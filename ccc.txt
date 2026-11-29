@@ -1,0 +1,2399 @@
+"""Shared EUCLID input controls, record types, and table behavior."""
+
+from collections import defaultdict
+from contextlib import closing, contextmanager
+from csv import writer
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from io import StringIO
+import os
+from pathlib import Path
+from queue import Empty, Queue
+import re
+import sqlite3
+from stat import S_ISREG
+import sys
+from textwrap import TextWrapper
+from threading import Event, Lock, Thread
+from tkinter import Canvas, filedialog, messagebox, Menu, Misc, Place, ttk, StringVar, Text, Wm
+from tkinter.font import Font
+from xml.dom import Node, minidom
+from xml.etree import ElementTree as ET
+from xml.parsers.expat import ExpatError
+from xml.sax.saxutils import escape
+
+import customtkinter as ctk
+
+import styles as s
+from apps.table_rows import TableRows
+
+
+class CommonMethods:
+    """Group shared EUCLID controls, record types, and database helpers."""
+
+    # The packaged executable lives at <project>/dist/EucTool.exe.
+    if getattr(sys, "frozen", False):
+        BASE_DIR = Path(sys.executable).resolve().parents[1]
+    else:
+        BASE_DIR = Path(__file__).resolve().parent
+    CONFIG_DIR = BASE_DIR / "config"
+    DATA_DIR = BASE_DIR / "data"
+    ASSETS_DIR = BASE_DIR / "assets"
+
+    DB_Name = DATA_DIR / "EUCLIDConfig.db"
+    ReportConfigFile = CONFIG_DIR / "JP-ReportConfig.txt"
+    citrix_List = CONFIG_DIR / "citrix.json"
+    AutosysFile = CONFIG_DIR / "Autosys-JP.txt"
+    ProgCalcFile = CONFIG_DIR / "JP-ProgCalc.txt"
+    ServiceGrpFile = CONFIG_DIR / "JP-ServiceGroup.txt"
+    BatchConfigFile = CONFIG_DIR / "BatchConfig.txt"
+    CalcGroupFile = CONFIG_DIR / "JP-CalcGroup.txt"
+    AutosysJsonFile = CONFIG_DIR / "Autosys.json"
+
+    EuclidRealTimeLogFolder = r"\\japan.nom\Data\EQ\Equity\Apps\EuclidLogs\RealTime"
+
+    NYE_JOB_LOG_SHARES = (
+        r"\\amp011848.americas.nom\logs",
+        r"\\amp013518.americas.nom\logs",
+    )
+    JP_JOB_LOG_SHARES = (
+        r"\\JPP019780.japan.nom\Temp",
+        r"\\JPP019800.japan.nom\Temp",
+        r"\\JPP018888.japan.nom\Temp",
+    )
+
+    SAMPLE_REPORT_CONFIG = "sample-report-config.xml"
+    CYCLE_HIGHLIGHTS = re.compile(
+        r"(?:^[ \t]*(?:\[Interrupt\][ \t]+)?|(?<=, )(?=CycleID:))"
+        r"(?P<label>CalcGroupName|Position|CycleID|Type|Description|Duration|"
+        r"MarketDataStream|TimeSlotStart|TimeSlotEnd|AliasSetName|Aliases|"
+        r"SequenceInterrupt\(s\)|YellowFlag|GreenFlag|Missable):"
+        r"(?:[ \t]+(?P<value>[^\r\n]+?))?(?=, CycleID:|$)",
+        re.MULTILINE,
+    )
+    _PASSWORD_FORMAT = b"EUCLID:DPAPI:1:"
+    PROGCYCLE_Resultmap = {}
+    _prog_cycle_config = None
+    _prog_cycle_lock = Lock()
+    JOBDETAILS = {}
+    JIL_DATA = {}
+    CONDITIONS = {}
+    DEPENDENTS = defaultdict(list)
+    RAW_JIL = {}
+    _autosys_loader = None
+
+    _JIL_FIELDS = (
+        "box_name", "condition", "command", "machine", "owner", "description",
+        "start_times", "term_run_time", "alarm_if_fail", "alarm_if_terminated",
+        "std_out_file", "std_err_file",
+        "days_of_week", "date_conditions", "group", "permission",
+    )
+    _JIL_HEADER = re.compile(r"^\s*(insert_job|insert_box):\s*(\S+)?(.*)$", re.IGNORECASE)
+    _JIL_JOB_TYPE = re.compile(r"\bjob_type:\s*(\w+)", re.IGNORECASE)
+    _JIL_DEPENDENCY = re.compile(
+        r"""(?<![\w.-])(?:success|failure|terminated|done|notrunning|exitcode|s|f|t|d|n|e)"""
+        r"""\s*\(\s*\(*\s*["']?(?P<job>[\w.-]+)["']?"""
+        r"""(?:[^()]|\([^()]*\))*\)""",
+        re.IGNORECASE,
+    )
+    _JIL_PLAIN_DEPENDENCY = re.compile(r"""(?<![\w.-])[\w.-]+(?![\w.-])""")
+
+    EMPTY_RESULT_MESSAGES = {
+        "Report Status": ("No matching reports", "Try a report name or reset the status filter."),
+        "Logfile Checker": ("No matching log files", "Try a log file name or an AutoSys job name."),
+        "Stress Config Details": ("No matching stress configurations",
+                                  "Enter a batch name, AutoSys job, or Run ID, or choose a specific stress set."),
+        "Calc Group Details": ("No matching calculation groups",
+                               "Try a group name or reset the group filter."),
+        "Calc Status": ("No calculation batches yet", "Completed batches appear as the log is updated."),
+        "Autosys Status": ("No AutoSys jobs to display", "Choose a watchlist and submit a refresh interval."),
+    }
+
+    @staticmethod
+    def xml_text(element, path):
+        """Return trimmed XML text or an empty string for a missing element."""
+        return (element.findtext(path) or "").strip()
+
+    @staticmethod
+    def prog_calc_schedule(group_name):
+        """Find a programmed calculation schedule by case-insensitive group name."""
+        key = group_name.casefold()
+        schedules = CommonMethods.prepareProgCalcCycle()
+        return next((text for name, text in schedules.items() if name.casefold() == key), "")
+
+    @staticmethod
+    def copy_text(owner, text):
+        """Replace the clipboard with the supplied text."""
+        owner.clipboard_clear()
+        owner.clipboard_append(text)
+
+    @staticmethod
+    def copy_tsv(owner, rows):
+        """Copy rows as quoted tab-separated values suitable for pasting."""
+        buffer = StringIO(newline="")
+        writer(buffer, delimiter="\t", lineterminator="\r\n").writerows(rows)
+        # Tk converts LF to CRLF when publishing Windows clipboard text.
+        CommonMethods.copy_text(owner, buffer.getvalue().replace("\r\n", "\n"))
+
+    @staticmethod
+    def close_date_picker(owner):
+        """Dismiss the active calendar without changing the selected date."""
+        if owner.calendar is not None:
+            owner.calendar.destroy()
+            owner.calendar = None
+
+    @staticmethod
+    def recent_date_range():
+        """Return the seven selectable calendar days, including today."""
+        today = date.today()
+        return today - timedelta(days=6), today
+
+    @staticmethod
+    def open_date_picker(owner, selected, minimum, maximum, on_pick, *, button):
+        """Open the calendar below its date button, or above it if space is limited."""
+        CommonMethods.close_date_picker(owner)
+        selected = min(max(selected, minimum), maximum)
+
+        def pick(value):
+            on_pick(value)
+            CommonMethods.close_date_picker(owner)
+
+        calendar = owner.calendar = s.DatePicker(
+            owner, selected, minimum, maximum, pick, lambda: CommonMethods.close_date_picker(owner),
+        )
+        calendar.update_idletasks()
+        width, height = calendar.winfo_reqwidth(), calendar.winfo_reqheight()
+        left = button.winfo_rootx() - owner.winfo_rootx()
+        top = button.winfo_rooty() - owner.winfo_rooty()
+        below = top + button.winfo_height()
+        x = max(0, min(left, owner.winfo_width() - width))
+        y = below if below + height <= owner.winfo_height() else max(0, top - height)
+        # Geometry from Tk is already in native pixels.
+        Place.place_configure(calendar, x=x, y=y, anchor="nw")
+        calendar.lift()
+
+    @staticmethod
+    def setup_app_icon(window):
+        """Load and apply application icons to the given window."""
+        from PIL import ImageTk
+        from tkinter import TclError
+
+        try:
+            app_icon = ImageTk.PhotoImage(s.render_brand_logo(128), master=window)
+        except (TclError, OSError, ValueError):
+            app_icon = None
+
+        if sys.platform == "win32":
+            ico_path = str(CommonMethods.asset_path("euclid.ico"))
+            try:
+                window.iconbitmap(ico_path)
+            except (TclError, OSError):
+                pass
+            else:
+                try:
+                    window.iconbitmap(default=ico_path)
+                except (TclError, OSError):
+                    pass
+                # Tk's iconphoto would replace the native ICO on Windows.
+                return app_icon
+
+        if app_icon is not None:
+            try:
+                window.iconphoto(True, app_icon)
+            except (TclError, OSError):
+                pass
+        return app_icon
+
+    @staticmethod
+    def center_main_window(window, width_ratio=0.70, height_ratio=0.65):
+        """Size and center the window relative to the screen."""
+        from tkinter import Wm
+        screen_width = window.winfo_screenwidth()
+        screen_height = window.winfo_screenheight()
+        width = round(screen_width * width_ratio)
+        height = round(screen_height * height_ratio)
+        x = (screen_width - width) // 2
+        y = (screen_height - height) // 2
+        # Screen dimensions and positions come from Tk. Use the same coordinate
+        # system for size so CustomTkinter does not apply its DPI factor again.
+        Wm.wm_geometry(window, f"{width}x{height}+{x}+{y}")
+
+    @staticmethod
+    def file_stat(path):
+        """Read file metadata safely, treating a missing path as None."""
+        import stat
+        try:
+            info = path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        return info if stat.S_ISREG(info.st_mode) else None
+
+    @staticmethod
+    def load_autosys_sample_rows():
+        """Read sample job statuses for associated rows."""
+        from apps.autosys_status import AutosysStatus
+        return AutosysStatus.load_sample_rows()
+
+    @staticmethod
+    def format_bytes(value):
+        """Format a byte size using B, KB, MB, or GB."""
+        if value is None or str(value).strip() in ("", "—", "-"):
+            return "—"
+        try:
+            val = float(value)
+        except (ValueError, TypeError):
+            return str(value)
+        for unit in ("B", "KB", "MB", "GB"):
+            if abs(val) < 1024 or unit == "GB":
+                return f"{val:,.0f} {unit}" if unit == "B" else f"{val:,.1f} {unit}"
+            val /= 1024
+        return f"{val:.1f} GB"
+
+    @staticmethod
+    def prepareProgCalcCycle():
+        """Load and cache the programming-cycle schedules."""
+        path = Path(CommonMethods.ProgCalcFile)
+        with CommonMethods._prog_cycle_lock:
+            info = path.stat()
+            signature = (path, info.st_mtime_ns, info.st_size)
+            if CommonMethods._prog_cycle_config == signature:
+                return CommonMethods.PROGCYCLE_Resultmap
+            root = ET.parse(path).getroot()
+            aliases, cycles = {}, {}
+            CommonMethods.build_ProgCalcMaps(root, aliases, cycles)
+            results = {
+                name: CommonMethods.getProgGroupDetails(root, aliases, cycles, name)
+                for group in root.findall("./CalcGroupSchedule")
+                if (name := group.get("CalcGroupName"))
+            }
+            CommonMethods.PROGCYCLE_Resultmap = results
+            CommonMethods._prog_cycle_config = signature
+            return results
+
+    @staticmethod
+    def build_ProgCalcMaps(xml_root, alias_sets, cycles):
+        """Index the named alias sets and cycle definitions in the Calc Group XML."""
+        for alias_set in xml_root.findall("./AliasSet"):
+            if name := alias_set.get("Name"):
+                alias_sets[name] = [text for alias in alias_set.findall("Alias")
+                                    if (text := (alias.text or "").strip())]
+        for cycle in xml_root.findall("./CalcCycle"):
+            if not (cycle_id := cycle.get("CycleID")):
+                continue
+            detail = dict(cycle.attrib)
+            detail["Aliases"] = [text for alias in cycle.findall("Alias")
+                                 if (text := (alias.text or "").strip())]
+            alias_set = cycle.find("AliasSet")
+            if alias_set is not None:
+                detail["AliasSetName"] = alias_set.get("Name")
+            cycles[cycle_id] = detail
+
+    @staticmethod
+    def formatProgCalcCycle(cycle, alias_sets, indent="    "):
+        """Format a cycle definition with its schedule window and aliases."""
+        duration = cycle.get("Duration") or ""
+        minutes = f"{int(duration) / 60:.2f} min" if duration.isascii() and duration.isdecimal() else "N/A"
+        lines = [f"{indent}Type: {cycle.get('Type') or 'N/A'}",
+                 f"{indent}Description: {cycle.get('Description') or 'N/A'}",
+                 f"{indent}Duration: {minutes}"]
+        for field in ("MarketDataStream", "TimeSlotStart", "TimeSlotEnd", "AliasSetName"):
+            if value := cycle.get(field):
+                lines.append(f"{indent}{field}: {value}")
+        aliases = cycle.get("Aliases") or alias_sets.get(cycle.get("AliasSetName"), ())
+        lines.append(f"{indent}Aliases:")
+        lines.extend(f"{indent}    - {alias}" for alias in aliases)
+        if not aliases:
+            lines.append(f"{indent}    (N/A)")
+        return "\n".join(lines)
+
+    @staticmethod
+    def getProgGroupDetails(xml_root, alias_sets, cycles, group_name):
+        """Describe a calculation group's sequence and interrupts."""
+        result = [f"CalcGroupName: {group_name}", ""]
+        schedule = next((group for group in xml_root.findall("./CalcGroupSchedule")
+                         if group.get("CalcGroupName") == group_name), None)
+        if schedule is None:
+            return "\n".join((*result, "(Group not found.)"))
+
+        seen = set()
+
+        def append_cycle(item):
+            cycle_id = item.get("CycleID")
+            if cycle_id in seen:
+                result.append("      (cycle already listed above)")
+            elif cycle_id in cycles:
+                result.append(CommonMethods.formatProgCalcCycle(cycles[cycle_id], alias_sets, indent="      "))
+                seen.add(cycle_id)
+            else:
+                result.append("      (cycle definition not found)")
+            result.append("")
+
+        sequence = schedule.find("CycleSequence")
+        if sequence is None:
+            result.append("  No CycleSequence found.")
+        else:
+            for item in sequence.findall("Item"):
+                result.append(f"  Position: {item.get('Position', '—')}, CycleID: {item.get('CycleID', '—')}")
+                append_cycle(item)
+        interrupts = schedule.findall("SequenceInterrupt")
+        if interrupts:
+            result.append("  SequenceInterrupt(s):")
+            for item in interrupts:
+                result.append(f"    [Interrupt] Position: {item.get('Position', '—')}, CycleID: {item.get('CycleID', '—')}")
+                result.extend(f"      {field}: {item.get(field, '—')}"
+                              for field in ("YellowFlag", "GreenFlag", "Missable"))
+                append_cycle(item)
+        return "\n".join(result).rstrip()
+
+    @staticmethod
+    def start_autosys_load():
+        """Start the process-wide JIL load from the app's startup path."""
+        if CommonMethods._autosys_loader is None:
+            worker = Thread(target=CommonMethods.loadAutosysFile, name="EUCLID AutoSys loader", daemon=True)
+            worker.start()
+            CommonMethods._autosys_loader = worker
+
+    @staticmethod
+    def wait_for_autosys():
+        """Wait from a consumer worker and report whether shared jobs are available."""
+        worker = CommonMethods._autosys_loader
+        if worker is not None:
+            worker.join()
+        return bool(CommonMethods.JIL_DATA)
+
+    @staticmethod
+    def loadAutosysFile():
+        """Read JIL and populate the shared AutoSys dictionaries."""
+        try:
+            with open(CommonMethods.AutosysFile, encoding="utf-8-sig", errors="replace", newline="") as source:
+                lines = source.readlines()
+        except OSError:
+            return False
+
+        records, raw_jil = CommonMethods._parse_jil_records(lines)
+        CommonMethods._publish_jil_records(records, raw_jil)
+        return bool(records)
+
+    @staticmethod
+    def _parse_jil_records(lines):
+        """Parse job fields and preserve the original JIL blocks."""
+        records = {}
+        raw_jil = {}
+        raw_block = []
+        current = None
+        for line in lines:
+            header = CommonMethods._JIL_HEADER.match(line.rstrip("\r\n"))
+            if header:
+                if current:
+                    raw_jil[current] = "".join(raw_block)
+                directive, current, suffix = header.groups()
+                raw_block = [line]
+                if current is None:
+                    continue
+                job_type = CommonMethods._JIL_JOB_TYPE.search(suffix)
+                is_box = directive.lower() == "insert_box" or (
+                    job_type is not None and job_type[1].lower() in ("b", "box")
+                )
+                records[current] = dict.fromkeys(CommonMethods._JIL_FIELDS, "")
+                records[current]["type"] = "BOX" if is_box else "JOB"
+            elif current:
+                raw_block.append(line)
+                key, separator, value = line.partition(":")
+                key = key.strip().lower()
+                value = value.strip()
+                if separator and key in CommonMethods._JIL_FIELDS:
+                    records[current][key] = value
+                elif key == "job_type" and value.lower() in ("b", "box"):
+                    records[current]["type"] = "BOX"
+                elif key in ("altname", "alt_name", "alternativename", "alternative_name"):
+                    records[current]["ALTName"] = value.strip("\"'")
+        if current:
+            raw_jil[current] = "".join(raw_block)
+
+        return records, raw_jil
+
+    @staticmethod
+    def _publish_jil_records(records, raw_jil):
+        """Publish definitions, dependency links, and aliases in loader order."""
+        CommonMethods.RAW_JIL.update(raw_jil)
+        CommonMethods.CONDITIONS.update(
+            (job, record["condition"]) for job, record in records.items() if record["condition"]
+        )
+        CommonMethods.build_reverse_map()
+        for job, record in records.items():
+            if record.get("ALTName"):
+                CommonMethods.JOBDETAILS.setdefault(job, {}).setdefault("ALTName", record["ALTName"])
+        CommonMethods.JIL_DATA.update(records)
+
+    @staticmethod
+    def _find_shared_job_log(job_name, *, cancelled=lambda: False):
+        """Find the newest matching file across the shared log folders for this job."""
+        escaped_name = re.escape(job_name)
+        is_nye = job_name.upper().startswith("NYE")
+        if is_nye:
+            shares = CommonMethods.NYE_JOB_LOG_SHARES
+            pattern = re.compile(rf".*{escaped_name}.*\.(?:log|txt)", re.IGNORECASE)
+        else:
+            shares = CommonMethods.JP_JOB_LOG_SHARES
+            pattern = re.compile(rf"{escaped_name}_?(?P<date>\d{{8}})?\.txt", re.IGNORECASE)
+
+        latest_path = None
+        latest_key = None
+        for share in shares:
+            if cancelled():
+                return None
+            try:
+                with os.scandir(share) as entries:
+                    for entry in entries:
+                        if cancelled():
+                            return None
+                        match = pattern.fullmatch(entry.name)
+                        if not match:
+                            continue
+                        try:
+                            if not entry.is_file():
+                                continue
+                            modified = entry.stat().st_mtime_ns
+                            date_text = match.groupdict().get("date")
+                            log_date = (datetime.strptime(date_text, "%Y%m%d").date() if date_text
+                                        else datetime.fromtimestamp(modified // 1_000_000_000).date())
+                        except (OSError, ValueError, OverflowError):
+                            continue
+                        key = (log_date, modified)
+                        if latest_key is None or key > latest_key:
+                            latest_key = key
+                            latest_path = Path(entry.path)
+            except OSError:
+                continue
+        return latest_path
+
+    @staticmethod
+    def find_latest_job_log(search, log_path="", *, cancelled=lambda: False):
+        """Resolve an explicit log, AutoSys job, or Config Viewer host and process ID."""
+        search = search.strip().strip('"')
+        log_path = log_path.strip().strip('"')
+        folder = Path(os.path.expandvars(log_path)).expanduser() if log_path else None
+        if search and Path(search).expanduser().is_file():
+            return Path(search).expanduser()
+
+        if cancelled():
+            return None
+        viewer_log = CommonMethods._find_config_viewer_log(search, folder, cancelled=cancelled)
+        if viewer_log is not None:
+            return viewer_log
+        if search:
+            if cancelled():
+                return None
+            shared_log = CommonMethods._find_shared_job_log(search, cancelled=cancelled)
+            if shared_log is not None:
+                return shared_log
+            if cancelled():
+                return None
+            job_log = CommonMethods._find_job_log_fallback(search, folder, cancelled=cancelled)
+            if job_log is not None:
+                return job_log
+        if folder and folder.is_file():
+            return folder
+        if search or log_path:
+            raise FileNotFoundError(f"No log file found for {search or log_path!r}.")
+        raise ValueError("Choose a log file or enter an AutoSys job name or host:PID, then press Submit.")
+
+    @staticmethod
+    def _find_config_viewer_log(search, folder, *, cancelled=lambda: False):
+        """Resolve either supported Config Viewer host and PID format."""
+        viewer = re.search(
+            r"Config Viewer Process Id\s+(\d+)[^\S\n]*.*?Hostname\s*:\s*([\w.-]+)",
+            search, re.IGNORECASE | re.DOTALL,
+        )
+        host_pid = re.fullmatch(r"([\w.-]+)\s*:\s*(\d+)", search)
+        if viewer or host_pid:
+            host, pid = (viewer[2], viewer[1]) if viewer else host_pid.groups()
+            account = os.environ.get("EUCLID_CONFIG_VIEWER_USER", "1041142")
+            filename = f"tk_prd_{account}_{host}_ConfigViewer_{pid}.log"
+            if "TOKWD" in host.upper():
+                roots = [Path.home() / "logs", Path("C:/Users") / account / "logs"]
+            else:
+                roots = [Path(fr"\\{host}\euclid32\logs")]
+            if folder and folder.is_dir():
+                roots.insert(0, folder)
+            for root in roots:
+                if cancelled():
+                    return None
+                candidate = root / filename
+                if candidate.is_file():
+                    return candidate
+            raise FileNotFoundError(f"Config Viewer log not found for {host}, PID {pid}.")
+        return None
+
+    @staticmethod
+    def _find_job_log_fallback(search, folder, *, cancelled=lambda: False):
+        """Find the newest job log from JIL output paths or alternate log folders."""
+        candidates = []
+        directories = []
+        if folder and folder.is_dir():
+            directories.append(folder)
+        configured_root = os.environ.get("EUCLID_JOB_LOG_FOLDER")
+        if configured_root:
+            directories.append(Path(configured_root).expanduser())
+        directories.append(Path(CommonMethods.EuclidRealTimeLogFolder))
+        CommonMethods.wait_for_autosys()
+        details = CommonMethods.JIL_DATA.get(CommonMethods.find_jil_job(search), {})
+        for field in ("std_out_file", "std_err_file"):
+            value = details.get(field, "").strip('"')
+            if value:
+                candidate = Path(os.path.expandvars(value)).expanduser()
+                if candidate.is_absolute() and candidate.is_file():
+                    candidates.append(candidate)
+                elif candidate.is_absolute():
+                    directories.append(candidate.parent)
+        search_key = Path(search).stem.casefold() if Path(search).suffix.lower() == ".log" else search.casefold()
+        job_name = re.compile(rf"(?<![\w]){re.escape(search_key)}(?![^\W\d_])")
+        for directory in dict.fromkeys(directories):
+            if cancelled():
+                return None
+            try:
+                for path in directory.iterdir():
+                    if cancelled():
+                        return None
+                    if path.suffix.casefold() in {".log", ".out", ".err", ".txt"} and job_name.search(path.stem.casefold()):
+                        if path.is_file():
+                            candidates.append(path)
+            except OSError:
+                continue
+        dated_logs = []
+        for candidate in candidates:
+            try:
+                dated_logs.append((candidate.stat().st_mtime_ns, candidate))
+            except OSError:
+                continue
+        if dated_logs:
+            return max(dated_logs, key=lambda entry: entry[0])[1]
+        return None
+
+    @staticmethod
+    def query_by_batch_name(name):
+        """Read the stored XML for one batch name."""
+        rows = CommonMethods.fetch_database_rows(
+            "SELECT XML FROM StressBatch WHERE BatchName = ?", (name,),
+        )
+        return rows[0][0] if rows else None
+
+    @staticmethod
+    def find_jil_job(name):
+        """Return the stored spelling of a job name, if the shared JIL defines it."""
+        key = name.casefold()
+        return next((job for job in CommonMethods.JIL_DATA if job.casefold() == key), None)
+
+    @staticmethod
+    def autosys_jobs_by_alias():
+        """Index explicit aliases and complete identifiers in AutoSys commands."""
+        jobs_by_alternate = {}
+        for job in dict.fromkeys((*CommonMethods.JOBDETAILS, *CommonMethods.JIL_DATA)):
+            details = CommonMethods.JOBDETAILS.get(job, {})
+            jil = CommonMethods.JIL_DATA.get(job, {})
+            alternate = (details.get("ALTName") or jil.get("ALTName") or "").strip()
+            if alternate:
+                aliases = (alternate.casefold(),)
+            else:
+                command = details.get("Cmd") or jil.get("command") or ""
+                aliases = dict.fromkeys(re.findall(r"[\w.-]+", command.casefold()))
+            for alias in aliases:
+                jobs_by_alternate.setdefault(alias, []).append(job)
+        return jobs_by_alternate
+
+    @staticmethod
+    def extract_AutoDeps(condition):
+        """Return the distinct job references in an AutoSys JIL condition."""
+        if not isinstance(condition, str) or not condition.strip():
+            return []
+        dependencies = set(CommonMethods._JIL_DEPENDENCY.findall(condition))
+        remainder = CommonMethods._JIL_DEPENDENCY.sub(" ", condition)
+        dependencies.update(
+            match for match in CommonMethods._JIL_PLAIN_DEPENDENCY.findall(remainder)
+            if match.casefold() not in {"and", "or", "not", "true", "false"}
+            and not match.lstrip("-.").replace(".", "", 1).isdecimal()
+        )
+        return sorted(dependencies)
+
+    @staticmethod
+    def build_reverse_map():
+        """Index jobs by the predecessors referenced in their JIL conditions."""
+        dependents = CommonMethods.DEPENDENTS
+        dependents.clear()
+        for job, condition in CommonMethods.CONDITIONS.items():
+            for predecessor in CommonMethods.extract_AutoDeps(condition):
+                dependents[predecessor].append(job)
+
+    @staticmethod
+    def show_xml(owner, title, xml_content, *, format_xml=True, font_size=13, font_family=s.FONT,
+                 compact=False, highlight=None, clipboard_text=None, fit_height=False, log_view=False):
+        """Show a read-only record with an optional original value for copying."""
+        if not xml_content:
+            return
+        popup_key = (title, xml_content, format_xml, font_size, font_family, compact, highlight, clipboard_text, fit_height, log_view)
+        existing = getattr(owner, "xml_window", None)
+        if existing is not None and existing.winfo_exists():
+            if getattr(owner, "_open_xml", None) == popup_key:
+                existing.lift()
+                existing.focus_set()
+                return
+            existing.destroy()
+
+        displayed_xml = CommonMethods._format_popup_xml(xml_content) if format_xml else xml_content
+
+        parent = owner.winfo_toplevel()
+        window = owner.xml_window = s.Popup(owner)
+        owner._open_xml = popup_key
+        window.title(title)
+        window.transient(parent)
+        window.configure(fg_color=s.CTK_PAGE)
+        window.grid_rowconfigure(1, weight=1)
+        window.grid_columnconfigure(0, weight=1)
+
+        icon_name = "Autosys Status" if compact else getattr(owner, "title", "Report Status")
+        s.popup_header(window, title, icon_name=icon_name if icon_name in s.PAGE_COLORS else "Report Status").grid(
+            row=0, column=0, sticky="ew", padx=s.GAP, pady=(s.GAP, 0))
+        content = CommonMethods._build_xml_viewer_content(
+            window, displayed_xml, (font_family, font_size), format_xml,
+            highlight=highlight, wrap=compact, fit_height=fit_height, log_view=log_view,
+        )
+        copy_value = displayed_xml if clipboard_text is None else clipboard_text
+        CommonMethods._build_xml_viewer_actions(window, owner, copy_value, compact=compact, log_content=content if log_view else None)
+        width = max(540, min(820, parent.winfo_width()))
+        height = 340 if compact else 640
+        if fit_height:
+            window.update_idletasks()
+            margin = max(12, round(window._apply_window_scaling(16)))
+            width = min(max(width, window.winfo_reqwidth()), max(1, window.winfo_screenwidth() - 2 * margin))
+            padding = 2 * content.winfo_pixels(content.cget("pady"))
+            if compact:
+                # The withdrawn popup may not have laid out the text widget yet.
+                # Estimate wrapping from the final width and the command's monospace font.
+                font = Font(root=window, font=(font_family, font_size))
+                horizontal_padding = 2 * (s.GAP + 2 + content.winfo_pixels(content.cget("padx")))
+                scrollbar_space = round(window._apply_window_scaling(20))
+                columns = (width - horizontal_padding - scrollbar_space) // max(1, font.measure("0"))
+                indent = len("command: ")
+                wrapper = TextWrapper(width=max(indent + 1, columns), subsequent_indent=" " * indent,
+                                      break_on_hyphens=False)
+                lines = sum(max(1, len(wrapper.wrap(line))) for line in displayed_xml.splitlines())
+                line_height = font.metrics("linespace") + content.winfo_pixels(content.cget("spacing1"))
+                text_height = (lines + 1) * line_height
+            else:
+                Wm.wm_geometry(window, f"{width}x{height}")
+                window.update_idletasks()
+                text_height = int(content.tk.call(str(content), "count", "-update", "-ypixels", "1.0", "end"))
+            chrome = window.winfo_reqheight() - content.winfo_reqheight()
+            height = chrome + text_height + padding
+        s.center_window(window, parent, width, height, clamp=True, bottom_margin=72)
+        window.bind("<Escape>", lambda _: window.destroy())
+        window.focus_set()
+
+    @staticmethod
+    def _build_xml_viewer_content(window, displayed_xml, font, format_xml, *, highlight=None, wrap=False, fit_height=False, log_view=False):
+        """Create the scrollable read-only text area and apply XML highlighting."""
+        frame = ctk.CTkFrame(window, **s.CARD)
+        frame.grid(row=1, column=0, sticky="nsew", padx=s.GAP, pady=s.GAP)
+        frame.grid_rowconfigure(0, weight=1)
+        frame.grid_columnconfigure(0, weight=1)
+        dark = ctk.get_appearance_mode() == "Dark"
+        content = Text(frame, wrap="word" if wrap else "none", font=font,
+                       background="#1E293B" if dark else s.SURFACE,
+                       foreground="#F8FAFC" if dark else s.INK,
+                       selectbackground="#1E3A8A" if dark else "#DBEAFE",
+                       selectforeground="#F8FAFC" if dark else "#0F172A",
+                       borderwidth=0, highlightthickness=0, padx=12, pady=10, spacing1=2)
+        if fit_height:
+            content.configure(height=1)
+        content_column = int(log_view)
+        if log_view:
+            frame.grid_columnconfigure(0, weight=0)
+            frame.grid_columnconfigure(1, weight=1)
+        content.grid(row=0, column=content_column, sticky="nsew", padx=2, pady=2)
+        scrollbars = [("y", {"row": 0, "column": content_column + 1, "sticky": "ns"})]
+        if not wrap:
+            scrollbars.append(("x", {"row": 1, "column": content_column, "sticky": "ew"}))
+        for axis, position in scrollbars:
+            orientation = "vertical" if axis == "y" else "horizontal"
+            scrollbar = ttk.Scrollbar(frame, orient=orientation, command=getattr(content, f"{axis}view"),
+                                      style=f"Euclid.{orientation.title()}.TScrollbar")
+            scrollbar.grid(**position)
+            scrollbar.grid_remove()
+            content.configure(**{f"{axis}scrollcommand": lambda first, last, bar=scrollbar:
+                                 s.update_scrollbar(bar, first, last)})
+
+        if format_xml:
+            content.tag_configure("markup", foreground="#93C5FD" if dark else "#1D4ED8")
+            content.tag_configure("comment", foreground="#94A3B8" if dark else s.MUTED)
+            content.tag_configure("xml_key", foreground="#FCD34D" if dark else "#92400E", font=(*font, "bold"))
+            content.tag_configure("xml_value", foreground="#5EEAD4" if dark else "#0F766E")
+            CommonMethods._insert_popup_xml(content, displayed_xml)
+        elif highlight is not None:
+            content.tag_configure("emphasis", foreground="#FF79AA" if dark else "#E52C70",
+                                  font=(*font, "italic"))
+            content.tag_configure("label", foreground="#93C5FD" if dark else "#1D4ED8", font=(*font, "bold"))
+            content.tag_configure("value", foreground="#5EEAD4" if dark else "#0F766E", font=(*font, "bold"))
+            field_tags = tuple(name for name in highlight.groupindex if name != "emphasis")
+            for name, colors in (
+                ("heading", ("#6D28D9", "#D8B4FE")),
+                ("success_count", ("#047857", "#6EE7B7")),
+                ("failed_count", ("#B91C1C", "#FCA5A5")),
+                ("other_count", ("#92400E", "#FCD34D")),
+            ):
+                if name in field_tags:
+                    content.tag_configure(name, foreground=colors[dark], font=(*font, "bold"))
+            if "label" in field_tags:
+                content.tag_configure("calc_group_heading", font=(font[0], font[1] + 4, "bold"))
+            offset = 0
+            for match in highlight.finditer(displayed_xml):
+                group_heading = "label" in field_tags and match.group("label") in ("CalcGroupName", "Calc Group")
+                spans = (
+                    ((name, match.span(name)) for name in field_tags if match.group(name) is not None)
+                    if field_tags else (("emphasis", match.span(match.lastgroup or 0)),)
+                )
+                for tag, (start, end) in spans:
+                    content.insert("end", displayed_xml[offset:start])
+                    tags = (tag, "calc_group_heading") if group_heading else (tag,)
+                    content.insert("end", displayed_xml[start:end], tags)
+                    offset = end
+            content.insert("end", displayed_xml[offset:])
+        else:
+            content.insert("end", displayed_xml)
+        if fit_height and not displayed_xml.endswith("\n"):
+            content.insert("end", "\n")
+        if wrap:
+            indent = Font(root=window, font=font).measure("command: ")
+            content.tag_configure("command_wrap", lmargin2=indent)
+            content.tag_add("command_wrap", "1.0", "end")
+        if log_view:
+            for level in ("ERROR", "WARN", "FATAL"):
+                palette, dark_ink = s.LOG_SEVERITY_STYLES[level]
+                content.tag_configure(level, foreground=dark_ink if dark else palette[1],
+                                      font=(*font, "bold"))
+            for match in re.finditer(r"\b(FATAL|ERROR|WARN(?:ING)?)\b", displayed_xml, re.IGNORECASE):
+                level = match[0].upper().replace("WARNING", "WARN")
+                content.tag_add(level, f"1.0 + {match.start()} chars", f"1.0 + {match.end()} chars")
+            CommonMethods._add_log_line_numbers(frame, content, font, dark)
+        # Let selection colors override the syntax tags while retaining their fonts.
+        content.tag_raise("sel")
+        content.configure(state="disabled")
+        return content
+
+    @staticmethod
+    def _add_log_line_numbers(frame, content, font, dark):
+        """Keep logical line numbers aligned with the visible log text."""
+        number_font = Font(root=content, font=font)
+        count = int(content.index("end-1c").split(".")[0])
+        width = number_font.measure(str(count)) + 18
+        gutter = Canvas(frame, width=width, bg="#0F172A" if dark else "#F1F5F9",
+                        borderwidth=0, highlightthickness=0, takefocus=False)
+        gutter.grid(row=0, column=0, sticky="ns", pady=2)
+        scroll_command = content.cget("yscrollcommand")
+
+        def redraw():
+            gutter.delete("all")
+            first = int(content.index("@0,0").split(".")[0])
+            last = int(content.index(f"@0,{content.winfo_height() - 1}").split(".")[0])
+            for line in range(first, last + 1):
+                info = content.dlineinfo(f"{line}.0")
+                if info:
+                    gutter.create_text(width - 8, info[1], anchor="ne", text=str(line),
+                                       font=number_font, fill=s.CTK_MUTED[dark])
+
+        def update_scroll(first, last):
+            content.tk.call(scroll_command, first, last)
+            redraw()
+
+        content.configure(yscrollcommand=update_scroll)
+        content.bind("<Configure>", lambda _: redraw(), add="+")
+
+    @staticmethod
+    def _build_xml_viewer_actions(window, owner, clipboard_text, *, compact=False, log_content=None):
+        """Keep clipboard and Close actions outside the scrollable content."""
+        actions = ctk.CTkFrame(window, fg_color="transparent")
+        actions.grid(row=2, column=0, sticky="" if compact else "e", padx=s.GAP, pady=(0, s.GAP))
+        if log_content is not None:
+            wrap = StringVar(master=actions, value="none")
+            s.checkbox(actions, text="Wrap lines", text_color=s.CTK_INK, variable=wrap, onvalue="word", offvalue="none",
+                       command=lambda: log_content.configure(wrap=wrap.get())).pack(
+                side="left", padx=(0, s.SPACE_M))
+        s.action_button(actions, text="Copy All", role="primary" if compact else "copy",
+                        state="normal" if clipboard_text else "disabled",
+                        command=lambda: CommonMethods.copy_text(owner, clipboard_text)).pack(
+            side="left", padx=(0, s.SPACE_S)
+        )
+        s.action_button(actions, text="Close", role="destructive" if compact else "close",
+                        command=window.destroy).pack(side="left")
+
+    @staticmethod
+    def _format_popup_xml(xml_content):
+        """Reindent structural XML and preserve whitespace in text and CDATA."""
+        def lines(node, indent=""):
+            children = node.childNodes
+            if (node.nodeType != Node.ELEMENT_NODE or not children or
+                    node.getAttribute("xml:space") == "preserve" or
+                    all(child.nodeType == Node.TEXT_NODE for child in children) or
+                    any(child.nodeType == Node.CDATA_SECTION_NODE or
+                        (child.nodeType == Node.TEXT_NODE and child.data.strip()) for child in children)):
+                yield indent + node.toxml()
+                return
+
+            shell = node.cloneNode(deep=False).toxml()
+            yield indent + shell[:-2] + ">"
+            for child in children:
+                if child.nodeType != Node.TEXT_NODE:
+                    yield from lines(child, indent + "  ")
+            yield f"{indent}</{node.tagName}>"
+
+        try:
+            with minidom.parseString(xml_content) as document:
+                return "\n".join(
+                    ['<?xml version="1.0"?>', *(line for node in document.childNodes for line in lines(node))]
+                )
+        except ExpatError:
+            return xml_content
+
+    @staticmethod
+    def _insert_popup_xml(content, xml):
+        """Color XML syntax while keeping the displayed and copied text intact."""
+        key_fields = {"AlternativeName", "Name", "OperationName", "OperationSetName",
+                      "StressingCalcGroupName", "ReportDestinationDirectory",
+                      "ReportDestinationDirector", "ReportDestinationFileName",
+                      "ReportNodeId", "ReportOutputFileName"}
+        tokens = re.finditer(r"""<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<(?:[^<>"']|"[^"]*"|'[^']*')+>""", xml)
+        end = 0
+        for token in tokens:
+            value = xml[end:token.start()]
+            content.insert("end", value, "xml_value" if value.strip() else "")
+            markup = token.group()
+            if markup.startswith("<![CDATA["):
+                content.insert("end", markup)
+            else:
+                element = re.match(r"</?([\w.:-]+)", markup)
+                tag = "comment" if markup.startswith("<!--") else "markup"
+                if element and element[1].rsplit(":", 1)[-1] in key_fields:
+                    tag = "xml_key"
+                content.insert("end", markup, tag)
+            end = token.end()
+        content.insert("end", xml[end:])
+
+    @staticmethod
+    def resource_path(relative_path):
+        """Resolve a configured resource relative to the application base directory."""
+        return os.path.join(CommonMethods.BASE_DIR, relative_path)
+
+    @staticmethod
+    def asset_path(name):
+        """Resolve a configured asset or use the copy shipped with the app."""
+        external = CommonMethods.ASSETS_DIR / name
+        if external.is_file():
+            return external
+        return Path(__file__).resolve().parent / "assets" / name
+
+    @staticmethod
+    def database_path():
+        """Prefer the primary database and support the legacy location."""
+        primary_database = CommonMethods.DB_Name
+        if primary_database.is_file():
+            return primary_database
+        entry_point = Path(sys.executable) if getattr(sys, "frozen", False) else Path(__file__)
+        legacy_database = entry_point.resolve().with_name("EuclidConfig.db")
+        if legacy_database.is_file():
+            return legacy_database
+        return primary_database
+
+    @staticmethod
+    def open_database():
+        """Open the existing SQLite database read-only beside the app."""
+        path = CommonMethods.database_path()
+        if not path.is_file():
+            raise FileNotFoundError(f"Database file not found: {path}")
+        connection = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+        try:
+            connection.create_function("casefold", 1, str.casefold)
+        except sqlite3.Error:
+            connection.close()
+            raise
+        return connection
+
+    @staticmethod
+    def fetch_database_rows(query, parameters=()):
+        """Execute a caller-supplied SELECT using bound parameters."""
+        try:
+            with closing(CommonMethods.open_database()) as connection:
+                return connection.execute(query, parameters).fetchall()
+        except sqlite3.Error as error:
+            raise sqlite3.OperationalError(f"Could not read EuclidConfig.db: {error}") from error
+
+    @staticmethod
+    def _load_credentials(name: str):
+        """Read a SQL profile and restore its password for the connection."""
+        sql = "SELECT server, port, database_name, uid, enc_pwd FROM credentials WHERE name = ?"
+        rows = CommonMethods.fetch_database_rows(sql, (name,))
+        if not rows:
+            raise ValueError(f"Credentials profile {name!r} not found in {CommonMethods.database_path()}.")
+        server, port, database_name, uid, password = rows[0]
+        return server, port, database_name, uid, CommonMethods._decode_password(password)
+
+    @staticmethod
+    def _windows_password_data(data: bytes, *, decrypt: bool) -> bytes:
+        """Protect or restore bytes with the current user's Windows DPAPI key."""
+        if sys.platform != "win32":
+            raise OSError("Windows is required to access encrypted EUCLID profiles.")
+
+        import ctypes
+        from ctypes import wintypes
+
+        class DataBlob(ctypes.Structure):
+            _fields_ = [("size", wintypes.DWORD), ("data", ctypes.c_void_p)]
+
+        crypt32 = ctypes.WinDLL("Crypt32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("Kernel32", use_last_error=True)
+        transform = crypt32.CryptUnprotectData if decrypt else crypt32.CryptProtectData
+        blob_pointer = ctypes.POINTER(DataBlob)
+        description_type = ctypes.POINTER(wintypes.LPWSTR) if decrypt else wintypes.LPCWSTR
+        transform.argtypes = [blob_pointer, description_type, blob_pointer, ctypes.c_void_p,
+                              ctypes.c_void_p, wintypes.DWORD, blob_pointer]
+        transform.restype = wintypes.BOOL
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        buffer = ctypes.create_string_buffer(data)
+        source = DataBlob(len(data), ctypes.addressof(buffer))
+        output = DataBlob()
+        description = None if decrypt else "EUCLID SQL profile"
+        forbid_ui = 1  # CRYPTPROTECT_UI_FORBIDDEN
+        if not transform(ctypes.byref(source), description, None, None, None, forbid_ui, ctypes.byref(output)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return ctypes.string_at(output.data, output.size) if output.size else b""
+        finally:
+            if output.data:
+                kernel32.LocalFree(output.data)
+
+    @staticmethod
+    def _decode_password(password):
+        """Restore a DPAPI value or read a legacy plain-text password."""
+        try:
+            if isinstance(password, bytes):
+                marker = CommonMethods._PASSWORD_FORMAT
+                if password.startswith(marker):
+                    password = CommonMethods._windows_password_data(password[len(marker):], decrypt=True)
+                password = password.decode("utf-8")
+        except (OSError, ValueError):
+            raise ValueError("Could not read the stored password. Re-enter it in Credential Manager.") from None
+        if not isinstance(password, str):
+            raise ValueError("This profile has no password. Enter one in Credential Manager.")
+        return password
+
+    @staticmethod
+    @contextmanager
+    def write_database():
+        """Open the shared SQLite database and commit or roll back the caller's writes."""
+        path = CommonMethods.database_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path)) as connection, connection:
+            yield connection
+
+    @staticmethod
+    @contextmanager
+    def _credential_writer():
+        """Initialize credential storage for a database transaction."""
+        with CommonMethods.write_database() as connection:
+            connection.execute("PRAGMA secure_delete = ON")
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS credentials (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT UNIQUE NOT NULL,
+                    server TEXT NOT NULL,
+                    port INTEGER,
+                    database_name TEXT NOT NULL,
+                    uid TEXT NOT NULL,
+                    enc_pwd BLOB NOT NULL,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            yield connection
+
+    @staticmethod
+    def list_credentials():
+        """List profile metadata without reading password values."""
+        with CommonMethods._credential_writer() as connection:
+            return connection.execute(
+                "SELECT name, server, port, database_name, uid FROM credentials ORDER BY name COLLATE NOCASE"
+            ).fetchall()
+
+    @staticmethod
+    def save_credentials(name, server, port, database, uid, password):
+        """Insert or update one profile using current-user Windows encryption."""
+        try:
+            encrypted = CommonMethods._windows_password_data(password.encode("utf-8"), decrypt=False)
+        except (OSError, ValueError):
+            raise ValueError("Windows could not encrypt the password for this account.") from None
+        stored = CommonMethods._PASSWORD_FORMAT + encrypted
+        with CommonMethods._credential_writer() as connection:
+            updated = connection.execute("""
+                UPDATE credentials SET server = ?, port = ?, database_name = ?, uid = ?, enc_pwd = ?
+                WHERE name = ?
+            """, (server, port, database, uid, stored, name))
+            if not updated.rowcount:
+                connection.execute("""
+                    INSERT INTO credentials (name, server, port, database_name, uid, enc_pwd)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """, (name, server, port, database, uid, stored))
+
+    @staticmethod
+    def delete_credentials(name):
+        """Delete the selected profile."""
+        with CommonMethods._credential_writer() as connection:
+            connection.execute("DELETE FROM credentials WHERE name = ?", (name,))
+
+    @staticmethod
+    def _make_connection_string(server: str, port: int | None, database: str, uid: str, pwd: str) -> str:
+        """Build the SQL Server ODBC connection string."""
+        server_part = f"{server},{port}" if port else server
+        fields = {"DRIVER": "SQL Server", "SERVER": server_part, "DATABASE": database, "UID": uid, "PWD": pwd}
+        if any(not isinstance(value, str) or chr(0) in value for value in fields.values()):
+            raise ValueError("The saved SQL Server profile contains an invalid connection field.")
+        return ";".join(key + "={" + value.replace("}", "}}") + "}" for key, value in fields.items())
+
+    @staticmethod
+    def execSQL(sql, profile_name="EUCLID-QA", *, parameters=()):
+        """Execute an ODBC lookup using the configured QA connection."""
+        if profile_name != "EUCLID-QA":
+            raise ValueError(f"No connection configured for profile {profile_name!r}.")
+        connection_string = os.environ.get("EUCLID_STRESS_ODBC_CONNECTION", "").strip()
+        if not connection_string:
+            try:
+                credentials = CommonMethods._load_credentials(profile_name)
+            except sqlite3.OperationalError as error:
+                raise OSError(f"Could not read the saved database connection profile: {error}") from None
+            connection_string = CommonMethods._make_connection_string(*credentials)
+        try:
+            import pyodbc
+        except ImportError as error:
+            raise ValueError("Install pyodbc to enable SQL Server database lookups.") from error
+        try:
+            with closing(pyodbc.connect(connection_string, timeout=10)) as connection:
+                with closing(connection.cursor()) as cursor:
+                    cursor.execute(sql, *parameters)
+                    return cursor.fetchall() if cursor.description is not None else None
+        except pyodbc.Error as error:
+            state = error.args[0] if error.args else ""
+            suffix = f" (SQLSTATE {state})" if isinstance(state, str) and re.fullmatch(r"[A-Z0-9]{5}", state) else ""
+            raise OSError(f"Could not query the stress database{suffix}.") from None
+
+    @staticmethod
+    def loadStressgroups():
+        """Return stress-group labels ordered by group ID."""
+        sql = """
+            SELECT STRESSGROUPID, DESCRIPTION
+            FROM EUCLID.STRESSGROUP
+            ORDER BY STRESSGROUPID
+            """
+        rows = CommonMethods.execSQL(sql) or ()
+        return [(group_id, description.strip()) for group_id, description in rows
+                if group_id is not None and description and description.strip()]
+
+    @staticmethod
+    def getAccountName(node_id):
+        """Look up an account name by its tree node ID."""
+        sql = "SELECT VALUE FROM EUCLID.TREENODEATTRIBUTES WHERE NODEID = ? AND ATTRIBUTEID = 0"
+        rows = CommonMethods.execSQL(sql, parameters=(int(node_id),))
+        return (rows[0][0] or "") if rows else ""
+
+    @staticmethod
+    def checkGreeks(greek_name):
+        """Return whether the stress database defines the given Greek."""
+        greek_name = greek_name.strip()
+        if not greek_name:
+            return False
+        sql = "SELECT 1 FROM EUCLID.GREEKNAMEMAPPINGS WHERE GREEKNAME = ?"
+        return bool(CommonMethods.execSQL(sql, parameters=(greek_name,)))
+
+    @staticmethod
+    def queryStressDetails(batchValue, sqlVal=None, Flag=0):
+        """Find StressBatch records by batch name or an operation-set reference."""
+        batch_pattern = xml_pattern = None
+        if sqlVal and Flag:
+            xml_pattern = f"%<OperationSet>{escape(sqlVal)}</OperationSet>%"
+        elif sqlVal:
+            xml_pattern = f"%<OperationSet>%{escape(batchValue)}%</OperationSet>%"
+        else:
+            batch_pattern = f"%{batchValue}" if "%" in batchValue and not batchValue.startswith("%") else batchValue
+        sql = "SELECT BatchName, XML FROM StressBatch WHERE BatchName LIKE ? OR XML LIKE ?"
+        return CommonMethods.fetch_database_rows(sql, (batch_pattern, xml_pattern)) or None
+
+    GST_SOURCE_FOLDER = (
+        r"\\japan.nom\data\EQ\Equity\Apps\EuclidFeeds\DownstreamFeeds\Prod\SentToBBSAxial\RiskStressGST"
+    )
+    _GST_UPLOAD_JOB = "GSTRunStat"
+    _gst_refresh_lock = Lock()
+
+    @staticmethod
+    def check_upload_status(cursor, job_name="GSTRunStat"):
+        """Check whether the given GST inventory was uploaded today."""
+        table = cursor.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'UploadStat' COLLATE NOCASE")
+        if table.fetchone() is None:
+            return False
+        row = cursor.execute(
+            "SELECT MAX(UploadDate) FROM UploadStat WHERE JobName = ?", (job_name,),
+        ).fetchone()
+        return str(row[0]) == datetime.now().strftime("%Y%m%d")
+
+    @staticmethod
+    def store_files_in_db(cursor):
+        """Scan the GST share before replacing the cache in the caller's transaction."""
+        records = []
+        with os.scandir(CommonMethods.GST_SOURCE_FOLDER) as entries:
+            for entry in entries:
+                if not entry.is_file():
+                    continue
+                info = entry.stat()
+                modified = datetime.fromtimestamp(info.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+                records.append((entry.name, modified, info.st_size))
+
+        if not cursor.connection.in_transaction:
+            cursor.execute("BEGIN IMMEDIATE")
+        cursor.execute("""CREATE TABLE IF NOT EXISTS GSTFiles
+                          (FileName TEXT NOT NULL, FileDate TEXT NOT NULL, FileSize INTEGER NOT NULL)""")
+        cursor.execute("""CREATE TABLE IF NOT EXISTS UploadStat
+                          (JobName TEXT PRIMARY KEY NOT NULL, UploadDate TEXT NOT NULL)""")
+        cursor.execute("DELETE FROM GSTFiles")
+        cursor.executemany("INSERT INTO GSTFiles (FileName, FileDate, FileSize) VALUES (?, ?, ?)", records)
+        cursor.execute("DELETE FROM UploadStat WHERE JobName = ?", (CommonMethods._GST_UPLOAD_JOB,))
+        cursor.execute(
+            "INSERT INTO UploadStat (JobName, UploadDate) VALUES (?, ?)",
+            (CommonMethods._GST_UPLOAD_JOB, datetime.now().strftime("%Y%m%d")),
+        )
+
+    @staticmethod
+    def _refresh_gst_cache(force):
+        """Reuse today's inventory or refresh the existing database atomically."""
+        with CommonMethods._gst_refresh_lock:
+            if not force:
+                with closing(CommonMethods.open_database()) as connection, closing(connection.cursor()) as cursor:
+                    has_cache = cursor.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'GSTFiles' COLLATE NOCASE"
+                    ).fetchone()
+                    if has_cache and CommonMethods.check_upload_status(cursor):
+                        return
+            path = CommonMethods.database_path()
+            with closing(sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True)) as connection:
+                with connection, closing(connection.cursor()) as cursor:
+                    CommonMethods.store_files_in_db(cursor)
+
+    _GST_FILE = re.compile(r"^gst_[^_]+_(?P<run_id>[0-9]+)_(?P<cob>[0-9]{8})(?=[:._-]|$)", re.IGNORECASE)
+    _GST_TIMESTAMP = re.compile(r"\.[0-9]{8}\.[0-9]{6}(?:[:.][^.]+)?$")
+
+    @staticmethod
+    def previous_business_dates(day, count):
+        """Return the preceding weekdays, most recent first."""
+        dates = []
+        while len(dates) < count:
+            day -= timedelta(days=1)
+            if day.weekday() < 5:
+                dates.append(day)
+        return dates
+
+    @staticmethod
+    def parse_runid_search(text):
+        """Split Run IDs or GST prefixes and reject mixed input."""
+        items = tuple(dict.fromkeys(item.casefold() for item in re.split(r"[,;\s]+", text.strip()) if item))
+        if not items:
+            raise ValueError("Enter one or more Run IDs or filename prefixes.")
+        numeric = [item.isascii() and item.isdecimal() for item in items]
+        if any(numeric) and not all(numeric):
+            raise ValueError("Search by Run IDs or by filename prefixes separately.")
+        return ("runid" if all(numeric) else "prefix"), items
+
+    @staticmethod
+    def gst_run_id(filename):
+        match = CommonMethods._GST_FILE.match(filename)
+        return match["run_id"] if match else None
+
+    @staticmethod
+    @staticmethod
+    def _scan_gst_folder(root, cob_dates):
+        """Collect all GST file metadata for the selected business dates."""
+        def fail(error):
+            raise error
+
+        if not root.is_dir():
+            raise OSError(f"GST folder is unavailable: {root}")
+        for folder, dirs, files in os.walk(root, onerror=fail):
+            directory = Path(folder)
+            dirs[:] = [name for name in dirs if not (directory / name).is_symlink()
+                       and not getattr(directory / name, "is_junction", lambda: False)()]
+            for name in files:
+                match = CommonMethods._GST_FILE.match(name)
+                if not match or match["cob"] not in cob_dates or CommonMethods._GST_TIMESTAMP.search(name):
+                    continue
+                path = directory / name
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    continue
+                if S_ISREG(info.st_mode):
+                    yield str(path.relative_to(root)), match["cob"], info.st_size
+
+    @staticmethod
+    def _read_gst_folder_inventory(root, cob_dates, reload):
+        root = Path(os.path.normcase(os.path.abspath(root)))
+        root_key = str(root)
+        db_path = CommonMethods.database_path()
+        with CommonMethods._gst_refresh_lock, closing(
+            sqlite3.connect(f"{db_path.as_uri()}?mode=rw", uri=True)
+        ) as connection:
+            connection.execute("CREATE TABLE IF NOT EXISTS GSTInventoryRoots (Root TEXT PRIMARY KEY)")
+            connection.execute("""CREATE TABLE IF NOT EXISTS GSTFolderInventory (
+                Root TEXT NOT NULL, BusinessDate TEXT NOT NULL, FilePath TEXT NOT NULL,
+                FileSize INTEGER NOT NULL, PRIMARY KEY (Root, BusinessDate, FilePath)
+            )""")
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                columns = {column[1] for column in connection.execute("PRAGMA table_info(GSTInventoryRoots)")}
+                for column in ("ScanDate", "COB", "PreviousCOB"):
+                    if column not in columns:
+                        connection.execute(f"ALTER TABLE GSTInventoryRoots ADD COLUMN {column} TEXT")
+            today = date.today().isoformat()
+            cached = connection.execute(
+                "SELECT ScanDate, COB, PreviousCOB FROM GSTInventoryRoots WHERE Root = ?", (root_key,)
+            ).fetchone()
+            if reload or cached != (today, *cob_dates):
+                records = [(root_key, day, path, size)
+                           for path, day, size in CommonMethods._scan_gst_folder(root, cob_dates)]
+                with connection:
+                    connection.execute("DELETE FROM GSTFolderInventory WHERE Root = ?", (root_key,))
+                    connection.executemany(
+                        "INSERT INTO GSTFolderInventory VALUES (?, ?, ?, ?)", records
+                    )
+                    connection.execute(
+                        """INSERT INTO GSTInventoryRoots (Root, ScanDate, COB, PreviousCOB)
+                           VALUES (?, ?, ?, ?)
+                           ON CONFLICT (Root) DO UPDATE SET ScanDate = excluded.ScanDate,
+                               COB = excluded.COB, PreviousCOB = excluded.PreviousCOB""",
+                        (root_key, date.today().isoformat(), *cob_dates),
+                    )
+            return connection.execute(
+                """SELECT FilePath, BusinessDate, FileSize FROM GSTFolderInventory
+                   WHERE Root = ? AND BusinessDate IN (?, ?)""", (root_key, *cob_dates)
+            ).fetchall()
+
+    @staticmethod
+    def find_gst_files(root, dates, kind, items, extensions=(), threshold_kb=0, *, reload=False):
+        """Pair files by their names and compare COB and previous COB sizes."""
+        cob, pcob = (day.strftime("%Y%m%d") for day in dates)
+        index = {}
+        for path, day, size in CommonMethods._read_gst_folder_inventory(root, (cob, pcob), reload):
+            relative = Path(path)
+            name = relative.name
+            match = CommonMethods._GST_FILE.match(name)
+            prefix, end = match.span("cob")
+            folders = tuple(part for part in relative.parts[:-1] if part != day)
+            key = (*folders, name[:prefix].casefold(), name[end:].casefold())
+            day_files = index.setdefault(key, {})
+            previous = day_files.get(day)
+            if previous is not None and previous[0] != relative:
+                raise ValueError(f"More than one GST file matches {name!r} for the same date.")
+            day_files[day] = (relative, size)
+        for key in sorted(index):
+            current, previous = (index[key].get(day) for day in (cob, pcob))
+            relative, _ = current or previous
+            filename = relative.name
+            if kind == "runid":
+                if CommonMethods.gst_run_id(filename) not in items:
+                    continue
+            elif not filename.casefold().startswith(items):
+                continue
+            if extensions and not filename.casefold().endswith(extensions):
+                continue
+            sizes = [file[1] if file else None for file in (current, previous)]
+            diff = sizes[0] - sizes[1] if None not in sizes else None
+            if diff is not None and abs(diff) < threshold_kb * 1024:
+                continue
+            record = (str(relative), dates[0].isoformat() if current else "—",
+                      f"{sizes[0]:,}" if current else "Missing",
+                      dates[1].isoformat() if previous else "—",
+                      f"{sizes[1]:,}" if previous else "Missing",
+                      f"{diff:+,}" if diff is not None else "Missing")
+            yield record
+
+    @staticmethod
+    def find_files_for_runid(runid, business_dates, reload=0, *, root=None, extensions=(),
+                             threshold_kb=0, include_reports=True):
+        """Compare GST files for exact Run IDs and optionally include linked report jobs."""
+        try:
+            kind, items = CommonMethods.parse_runid_search(str(runid))
+            if kind != "runid":
+                raise ValueError("Enter one or more numeric Run IDs.")
+            rows, warning = CommonMethods._compare_gst_files(
+                business_dates, kind, items, reload, root, extensions, threshold_kb,
+            )
+            if include_reports:
+                rows.extend(CommonMethods.getStressReports(",".join(items)))
+            return rows, warning
+        except (OSError, ValueError, sqlite3.Error) as error:
+            return [], str(error)
+
+    @staticmethod
+    def find_files_for_prefix(prefix, business_dates, reload=0, *, root=None, extensions=(), threshold_kb=0):
+        """Compare GST files whose names start with any of the literal prefixes."""
+        try:
+            prefixes = tuple(dict.fromkeys(
+                part.strip().casefold() for part in re.split(r"[,;]", str(prefix)) if part.strip()
+            ))
+            if not prefixes:
+                raise ValueError("Filename prefix cannot be empty.")
+            return CommonMethods._compare_gst_files(
+                business_dates, "prefix", prefixes, reload, root, extensions, threshold_kb,
+            )
+        except (OSError, ValueError, sqlite3.Error) as error:
+            return [], str(error)
+
+    @staticmethod
+    def formatSize(size):
+        """Format a byte count with binary scaling and standard size labels."""
+        value = float(size or 0)
+        for unit in ("B", "KB", "MB", "GB"):
+            if abs(value) < 1024:
+                return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+            value /= 1024
+        return f"{value:.1f} TB"
+
+    @staticmethod
+    def _compare_gst_files(business_dates, kind, items, reload, root, extensions, threshold_kb):
+        dates = tuple(business_dates)[:2]
+        if len(dates) < 2:
+            raise ValueError("Not enough business dates selected.")
+        if dates[0] <= dates[1]:
+            raise ValueError("COB date must be after Previous COB date.")
+        root = root or os.environ.get("EUCLID_GST_ROOT")
+        if root:
+            return list(CommonMethods.find_gst_files(
+                root, dates, kind, items, extensions, threshold_kb, reload=reload,
+            )), None
+
+        cob, pcob = (day.strftime("%Y%m%d") for day in dates)
+        entries, warning = CommonMethods._read_gst_cache(cob, pcob, reload)
+        pairs = CommonMethods._pair_gst_cache_entries(entries, cob, pcob, kind, items, extensions)
+        return CommonMethods._format_gst_comparisons(pairs, cob, pcob, threshold_kb), warning
+
+    @staticmethod
+    def _read_gst_cache(cob, pcob, reload):
+        """Read cached inventory for both dates and retain any refresh warning."""
+        refresh_error = None
+        try:
+            CommonMethods._refresh_gst_cache(reload)
+        except (OSError, sqlite3.Error) as error:
+            refresh_error = error
+
+        sql = """SELECT Filename, FileDate, FileSize FROM GSTFiles
+                 WHERE Filename LIKE ? OR Filename LIKE ?"""
+        try:
+            entries = CommonMethods.fetch_database_rows(sql, (f"%{cob}%", f"%{pcob}%"))
+        except (OSError, sqlite3.Error):
+            if refresh_error is not None:
+                raise ValueError(f"Could not refresh the GST file cache: {refresh_error}") from refresh_error
+            raise
+
+        warning = f"Using the existing GST cache. Refresh failed: {refresh_error}" if refresh_error else None
+        return entries, warning
+
+    @staticmethod
+    def _pair_gst_cache_entries(entries, cob, pcob, kind, items, extensions):
+        """Filter cached filenames and select one record per comparison date."""
+        dates_in_name = re.compile(r"(?<![0-9])[0-9]{8}(?![0-9])")
+        pairs = {}
+        for filename, file_date, file_size in entries:
+            if not filename:
+                continue
+            name = str(filename)
+            folded = name.casefold()
+            if extensions and not folded.endswith(extensions):
+                continue
+            if kind == "runid":
+                match = CommonMethods._GST_FILE.match(name)
+                if not match or match["run_id"] not in items or match["cob"] not in (cob, pcob):
+                    continue
+                day = match["cob"]
+                start, end = match.span("cob")
+                key = folded[:start] + "{date}" + folded[end:]
+            else:
+                if not folded.startswith(items):
+                    continue
+                match = next((match for match in dates_in_name.finditer(name)
+                              if match[0] in (cob, pcob)), None)
+                if match is None:
+                    continue
+                day = match[0]
+                key = dates_in_name.sub(
+                    lambda token: "{date}" if token[0] in (cob, pcob) else token[0], folded,
+                )
+            versions = pairs.setdefault(key, {})
+            candidate = (name, str(file_date or day), int(file_size or 0))
+            previous = versions.get(day)
+            if previous is None or (candidate[1], candidate[0], candidate[2]) > (previous[1], previous[0], previous[2]):
+                versions[day] = candidate
+        return pairs
+
+    @staticmethod
+    def _format_gst_comparisons(pairs, cob, pcob, threshold_kb):
+        """Format paired sizes, differences, and missing files for the table."""
+        rows = []
+        for versions in pairs.values():
+            current, previous = versions.get(cob), versions.get(pcob)
+            diff_text = "MISSING"
+            if current and previous:
+                diff = current[2] - previous[2]
+                if abs(diff) < threshold_kb * 1024:
+                    continue
+                diff_text = "  -"
+                if diff:
+                    sign = "+" if diff > 0 else "-"
+                    percentage = f" ({diff / previous[2]:+.1%})" if previous[2] else ""
+                    diff_text = f"{sign}{CommonMethods.formatSize(abs(diff))}{percentage}"
+            filename = (current or previous)[0]
+            rows.append((
+                filename, current[1] if current else "MISSING",
+                CommonMethods.formatSize(current[2]) if current else "MISSING",
+                previous[1] if previous else "MISSING",
+                CommonMethods.formatSize(previous[2]) if previous else "MISSING",
+                diff_text,
+            ))
+        return rows
+
+    @staticmethod
+    def getStressReports(runid):
+        """Collect the report batches and AutoSys jobs linked to a Run ID."""
+        CommonMethods.wait_for_autosys()
+        rows = []
+        with closing(CommonMethods.open_database()) as connection:
+            with closing(connection.cursor()) as cursor:
+                CommonMethods.getStressReportDetails(cursor, runid, rows)
+        return rows
+
+    @staticmethod
+    def getStressReportDetails(cursor, runID, DatSet):
+        """Append unique report batch and job pairs for one or more Run IDs."""
+        run_ids = {
+            value for part in str(runID).split(",")
+            if (value := part.strip()).isascii() and value.isdecimal()
+        }
+        if not run_ids:
+            return
+        jobs_by_batch = CommonMethods.autosys_jobs_by_alias()
+
+        seen = {(row[0].strip().casefold(), row[1]) for row in DatSet}
+        sql = "SELECT BatchName, GSTRunIds FROM StressReports WHERE GSTRunIds LIKE ?"
+        for run_id in sorted(run_ids):
+            for batch_name, stored_ids in cursor.execute(sql, (f"%{run_id}%",)):
+                if run_id not in re.findall(r"[0-9]+", str(stored_ids)):
+                    continue
+                batch = (batch_name or "").strip().casefold()
+                for job in jobs_by_batch.get(batch, ()):
+                    alternate = (CommonMethods.JOBDETAILS.get(job, {}).get("ALTName") or batch_name).strip()
+                    pair = (batch, job)
+                    if pair not in seen:
+                        seen.add(pair)
+                        DatSet.append((alternate, job, "—", "—", "—", "—"))
+
+
+class InputPanel(ctk.CTkFrame):
+    """Collect the configuration path, search terms, and stress set."""
+
+    @dataclass(frozen=True)
+    class Inputs:
+        """Carry the shared configuration path, search terms, and stress set."""
+        config_path: str
+        search: str
+        stress: str
+        refresh_interval: str = ""
+
+        def refresh_delay(self, default_ms=None):
+            """Convert the submitted minutes into a validated timer delay."""
+            if not self.refresh_interval and default_ms is not None:
+                return default_ms
+            try:
+                minutes = float(self.refresh_interval)
+            except ValueError:
+                minutes = 0
+            if not 1 <= minutes <= 180:
+                raise ValueError("Enter a refresh interval between 1 and 180 minutes.")
+            return int(minutes * 60_000)
+
+    def __init__(self, parent, apply, *, on_close):
+        """Build the input toolbar and register its button callbacks."""
+        super().__init__(parent, **s.CARD)
+        self.apply = apply
+        self.on_close = on_close
+        self.config = StringVar(self)
+        self.search = StringVar(self)
+        self.stress = StringVar(self, "All stress sets")
+        self.stress_enabled = False
+        self.refresh_enabled = False
+        self.refresh_interval = StringVar(self)
+        self.grid_columnconfigure(0, weight=3)
+        self.grid_columnconfigure(1, weight=2)
+        self.field_labels = []
+        self._build_config_field()
+        self._build_search_field()
+        self._build_stress_selector()
+        self._build_refresh_field()
+        self._build_action_buttons()
+        self._bind_submit_keys()
+        self.bind("<Configure>", self._layout_fields)
+
+    def _layout_fields(self, event=None):
+        """Move optional controls to a second row when space is limited."""
+        width = self.winfo_width() if event is None else event.width
+        extra = self.stress_enabled or self.refresh_enabled
+        compact = extra and width < self._apply_widget_scaling(920)
+        layout = (self.stress_enabled, self.refresh_enabled, compact)
+        if layout == getattr(self, "_toolbar_layout", None):
+            return
+        self._toolbar_layout = layout
+        if self.stress_enabled:
+            if compact:
+                self.stress_divider.grid_remove()
+            else:
+                self.stress_divider.grid()
+            self.stress_group.grid(
+                row=1 if compact else 0,
+                column=0 if compact else 2,
+                columnspan=2 if compact else 1,
+                sticky="w",
+                padx=s.SPACE_S if compact else (0, s.SPACE_S),
+                pady=(0, s.SPACE_S) if compact else s.SPACE_S,
+            )
+        else:
+            self.stress_group.grid_remove()
+        if self.refresh_enabled:
+            if compact:
+                self.refresh_divider.pack_forget()
+            else:
+                self.refresh_divider.pack(side="left", fill="y", padx=(0, s.SPACE_S), pady=2, before=self.refresh_label)
+            self.refresh_group.grid(row=int(compact), column=0 if compact else 2,
+                                    columnspan=2 if compact else 1, sticky="w",
+                                    padx=s.SPACE_S if compact else (0, s.SPACE_S),
+                                    pady=(0, s.SPACE_S) if compact else s.SPACE_S)
+        else:
+            self.refresh_group.grid_remove()
+        self.action_group.grid_configure(column=3 if extra and not compact else 2)
+
+    def _build_config_field(self):
+        """Place the configuration label, path field, and file picker button."""
+        file_group = ctk.CTkFrame(self, fg_color="transparent")
+        file_group.grid(row=0, column=0, sticky="ew", padx=s.SPACE_S, pady=s.SPACE_S)
+        file_group.grid_columnconfigure(1, weight=1)
+        lbl = s.input_label(file_group, "Config:", size=s.TOOLBAR_LABEL_SIZE, bold=True, color=s.CTK_MUTED)
+        lbl.grid(row=0, column=0, sticky="w", padx=(0, s.SPACE_XS))
+        self.field_labels.append(lbl)
+        path_field, self.path = s.clearable_entry(
+            file_group, self.config, placeholder_text="Select or paste config path…",
+        )
+        path_field.grid(row=0, column=1, sticky="ew")
+        self.config.set(str(CommonMethods.ReportConfigFile))
+        s.attach_tooltip(self.path, lambda: self.config.get().strip())
+        browse_button = s.action_button(
+            file_group, text="", image=s.vector_icon("browse", "#1D4ED8", "#93C5FD", size=20),
+            role="secondary", command=self.browse, width=38, fg_color=s.CTK_SOFT, hover_color=s.CTK_SELECTED,
+            border_color=("#BFDBFE", "#1E3A8A"),
+        )
+        browse_button.grid(row=0, column=2, padx=(s.SPACE_XS, 0))
+        s.attach_tooltip(browse_button, "Browse for a config file or log path")
+
+    def _build_search_field(self):
+        """Place the search label and clearable record search field."""
+        search_group = ctk.CTkFrame(self, fg_color="transparent")
+        search_group.grid(row=0, column=1, sticky="ew", padx=(0, s.SPACE_S), pady=s.SPACE_S)
+        search_group.grid_columnconfigure(2, weight=1)
+        ctk.CTkFrame(search_group, width=1, height=24, fg_color=s.CTK_BORDER, corner_radius=0).grid(
+            row=0, column=0, sticky="ns", padx=(0, s.SPACE_S), pady=2)
+        lbl = s.input_label(search_group, "Search:", size=s.TOOLBAR_LABEL_SIZE, bold=True, color=s.CTK_MUTED)
+        lbl.grid(row=0, column=1, sticky="w", padx=(0, s.SPACE_XS))
+        self.field_labels.append(lbl)
+        search_field, self.query = s.clearable_entry(
+            search_group, self.search, prefix_icon="search", placeholder_text="Filter by name, job, or keyword…",
+        )
+        search_field.grid(row=0, column=2, sticky="ew")
+
+    def _build_stress_selector(self):
+        """Place the stress label and dropdown in the input toolbar."""
+        self.stress_group = ctk.CTkFrame(self, fg_color="transparent")
+        self.stress_group.grid(row=0, column=2, sticky="w", padx=(0, s.SPACE_S), pady=s.SPACE_S)
+        self.stress_divider = ctk.CTkFrame(self.stress_group, width=1, height=24, fg_color=s.CTK_BORDER, corner_radius=0)
+        self.stress_divider.grid(row=0, column=0, sticky="ns", padx=(0, s.SPACE_S), pady=2)
+        lbl = s.input_label(self.stress_group, "Stress:", size=s.TOOLBAR_LABEL_SIZE, bold=True, color=s.CTK_MUTED)
+        lbl.grid(row=0, column=1, sticky="w", padx=(0, s.SPACE_XS))
+        self.field_labels.append(lbl)
+        self.stress_selector = s.option_menu(
+            self.stress_group, variable=self.stress, values=["All stress sets"],
+        )
+        self.stress_selector.grid(row=0, column=2)
+        self.stress_feedback = ""
+        s.attach_tooltip(self.field_labels[2], lambda: self.stress_feedback)
+
+    def set_stress_feedback(self, message, *, has_groups=False):
+        """Flag a failed stress-group lookup without altering the table."""
+        self.stress_feedback = message
+        self.field_labels[2].configure(text="Stress (XML):" if message and has_groups else
+                                      "Stress (!):" if message else "Stress:")
+
+    def _build_refresh_field(self):
+        self.refresh_group = ctk.CTkFrame(self, fg_color="transparent")
+        self.refresh_divider = ctk.CTkFrame(self.refresh_group, width=1, height=24, fg_color=s.CTK_BORDER, corner_radius=0)
+        self.refresh_divider.pack(side="left", fill="y", padx=(0, s.SPACE_S), pady=2)
+        self.refresh_label = s.input_label(self.refresh_group, "Refresh (min):", size=s.TOOLBAR_LABEL_SIZE,
+                        bold=True, color=s.CTK_MUTED)
+        self.refresh_label.pack(side="left", padx=(0, s.SPACE_XS))
+        spinner_frame = ctk.CTkFrame(
+            self.refresh_group, fg_color=s.CTK_SURFACE, border_width=1,
+            border_color=s.CTK_BORDER, corner_radius=s.CONTROL_RADIUS, height=s.CONTROL,
+        )
+        spinner_frame.pack(side="left")
+        self.refresh_spinner = ttk.Spinbox(
+            spinner_frame, from_=1, to=180, increment=1, width=4,
+            textvariable=self.refresh_interval, style="Euclid.TSpinbox",
+        )
+        self.refresh_spinner.pack(padx=5, pady=2)
+        self.refresh_spinner.bind("<FocusIn>", lambda _e: spinner_frame.configure(border_color=s.ACCENT), add="+")
+        self.refresh_spinner.bind("<FocusOut>", lambda _e: spinner_frame.configure(border_color=s.CTK_BORDER), add="+")
+        s.attach_tooltip(self.refresh_spinner, "Refresh interval in minutes (1–180). Click Submit to apply.")
+
+    def _build_action_buttons(self):
+        """Reserve room beside the input fields for Submit and Close."""
+        self.action_group = ctk.CTkFrame(self, fg_color="transparent")
+        self.action_group.grid(row=0, column=3, padx=(0, s.SPACE_S), pady=s.SPACE_S, sticky="e")
+        ctk.CTkFrame(self.action_group, width=1, height=24, fg_color=s.CTK_BORDER, corner_radius=0).pack(
+            side="left", fill="y", padx=(0, s.SPACE_S), pady=2)
+        button_font = (s.FONT, s.TOOLBAR_ACTION_FONT_SIZE, "bold")
+        self.submit_button = s.action_button(self.action_group, text="Submit", role="primary", width=84,
+                                             font=button_font, command=self.submit)
+        self.submit_button.pack(side="left")
+        close_button = s.action_button(self.action_group, text="Close", role="secondary", width=84,
+                                       font=button_font, command=self.on_close,
+                                       fg_color=("#FFF1F2", "#2D161E"), hover_color=("#FFE4E6", "#4C1D24"),
+                                       text_color=(s.DANGER, "#FDA4AF"), border_color=("#FECDD3", "#881337"))
+        close_button.pack(side="left", padx=(s.SPACE_XS, 0))
+        s.attach_tooltip(close_button, "Close the window to the taskbar")
+
+    def _bind_submit_keys(self):
+        """Submit the filters when Enter is pressed in either text field."""
+        for widget in (self.path, self.query, self.refresh_spinner):
+            widget.bind("<Return>", lambda _: self.submit())
+
+    def browse(self):
+        """Choose the file appropriate for the active view."""
+        label = self.field_labels[0].cget("text")
+        title = {"Log file:": "Choose a log file",
+                 "Watchlist:": "Choose an AutoSys JSON watchlist"}.get(label, "Choose a configuration")
+        if label == "Log folder:":
+            chosen = filedialog.askdirectory(parent=self, title="Choose a BatchCycle log folder", mustexist=True)
+        else:
+            chosen = filedialog.askopenfilename(parent=self, title=title)
+        if chosen:
+            self.config.set(str(Path(chosen)))
+
+    def snapshot(self):
+        """Capture current field values, including edits that have yet to be applied."""
+        return InputPanel.Inputs(self.config.get(), self.search.get(), self.stress.get(), self.refresh_interval.get())
+
+    def restore(self, inputs, *, stress_enabled, refresh_enabled=False):
+        """Restore a view’s field values and enable its applicable controls."""
+        for variable, value in ((self.config, inputs.config_path), (self.search, inputs.search),
+                                (self.stress, inputs.stress), (self.refresh_interval, inputs.refresh_interval)):
+            if variable.get() != value:
+                variable.set(value)
+        self.stress_enabled = stress_enabled
+        self.refresh_enabled = refresh_enabled
+        self._layout_fields()
+
+    def submit(self, *, apply=None):
+        """Collect the current inputs and send them to the selected callback."""
+        inputs = InputPanel.Inputs(
+            self.config.get().strip(), self.search.get().strip(), self.stress.get(),
+            self.refresh_interval.get().strip() if self.refresh_enabled else "",
+        )
+        if self.refresh_enabled:
+            try:
+                inputs.refresh_delay()
+            except ValueError as error:
+                messagebox.showerror("Refresh interval", str(error), parent=self)
+                self.refresh_spinner.focus_set()
+                return
+        (self.apply if apply is None else apply)(inputs)
+
+
+class TablePage(ctk.CTkFrame):
+    """Provide shared layout, filtering, and record actions for data tables."""
+
+    @dataclass(frozen=True)
+    class Column:
+        """Describe a table column’s label and cell alignment."""
+        label: str
+        anchor: str = "w"
+
+    @dataclass(frozen=True)
+    class Row:
+        """Carry display values, optional details, and related job names."""
+        values: tuple
+        details: str = ""
+        job_names: tuple[str, ...] = ()
+        style: str = ""
+
+    supports_stress_set = False
+    SHOW_ROW_NUMBERS = True
+    SORTABLE = True
+    FILTER_COLUMN = "Status"
+    HIGHLIGHT_SEARCH = True
+    TABLE_WORD_COLORS = {}
+    SPACER_BEFORE_STYLE = None
+    ROW_ID_COLUMNS = (0,)
+    PINNED_COLUMN = None
+    SHOW_SIDE_DETAILS = False
+
+    def __init__(self, parent, title, columns):
+        """Initialize table state and build the reusable page controls."""
+        super().__init__(parent, fg_color="transparent")
+        self.columns = columns
+        self.number_offset = int(self.SHOW_ROW_NUMBERS and columns[0].label != "#")
+        self.table_columns = (self.Column("#", "center"), *columns) if self.number_offset else columns
+        self.title = title
+        self.rows = []
+        self.display_rows = []
+        self.search_rows = []
+        self.total_records = 0
+        self.show_empty_result = False
+        self._row_stream = None
+        self._pending_stream = None
+        self._stream_error = None
+        self.last_successful_refresh = None
+        self.refresh_error = None
+        self._deferred_fit_widths = None
+        self.filter_status_index = next((i for i, col in enumerate(columns) if col.label == self.FILTER_COLUMN), None)
+        self.quick_filter = None
+        self.filter_chips = {}
+        self.sort_column = None
+        self.descending = False
+        header_parent = getattr(parent, "header_parent", None)
+        self.external_header = header_parent is not None
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(0 if self.external_header else 1, weight=1)
+        self._build_heading(header_parent or self)
+        self._build_table()
+        self._bind_table_actions()
+
+    def _build_heading(self, parent):
+        """Create the page title, quick filters, record count, and table actions."""
+        self.heading = heading = ctk.CTkFrame(parent, fg_color="transparent")
+        heading.grid(row=0, column=0, sticky="ew", pady=(2, 4))
+        accent_fill, accent_ink = s.PAGE_COLORS[self.title]
+        single_row = self.title in ("Calc Status", "Report Status")
+        heading.grid_columnconfigure(1 if single_row else 0, weight=1)
+        self.page_label = ctk.CTkLabel(
+            heading, text=f" {self.title}",
+            image=s.vector_icon(self.title, accent_ink, accent_ink, size=18),
+            compound="left", font=(s.FONT, 18, "bold"), text_color=accent_ink, height=24,
+        )
+        self.page_label.grid(row=0, column=0, sticky="w")
+        self.count = s.label(heading, "", size=12, color=accent_ink, bold=True, height=22,
+                           fg_color=accent_fill, corner_radius=s.CONTROL_RADIUS, padx=s.SPACE_S)
+        self.count.grid(row=0, column=3 if single_row else 2, sticky="e", padx=(s.SPACE_S, 0))
+        self.count.grid_remove()
+        self.chip_group = ctk.CTkFrame(heading, fg_color="transparent")
+        self.refresh_status = None
+        self.toolbar = ctk.CTkFrame(heading, fg_color="transparent")
+        self.toolbar.grid(row=0, column=4 if single_row else 3, sticky="e", padx=(s.SPACE_XS, 0))
+        widgets = [heading, self.page_label, self.count, self.toolbar]
+        if hasattr(self, "REFRESH_MS"):
+            self.refresh_status = s.label(
+                heading, "Awaiting first check", size=11, bold=True, color=s.CTK_MUTED,
+                height=22, fg_color=s.CTK_QUIET, corner_radius=11, padx=s.SPACE_S,
+            )
+            s.attach_tooltip(self.refresh_status, lambda: self.refresh_error)
+            if single_row:
+                self.refresh_status.grid(row=0, column=1, sticky="w", padx=s.SPACE_S)
+            widgets.append(self.refresh_status)
+        if not single_row:
+            for widget in widgets:
+                Misc.bind(widget, "<Configure>", self._layout_filter_chips, add="+")
+
+    def _refresh_filter_chips(self, *, complete=True):
+        """Use the submitted results to build exact-match filters."""
+        labels = tuple(dict.fromkeys(value for row in self.search_rows for value in self._row_filter_values(row)))
+        if complete and self.quick_filter not in labels:
+            self.quick_filter = None
+        choices = (*labels, None) if labels else ()
+        if tuple(self.filter_chips) == choices:
+            return
+        for chip in self.filter_chips.values():
+            chip.destroy()
+        self.filter_chips = {
+            name: s.filter_chip(self.chip_group, self.title, name or "Reset",
+                                command=lambda choice=name: self.select_quick_filter(choice))
+            for name in choices
+        }
+        self._chip_layout = None
+        self._layout_filter_chips()
+
+    def _row_filter_values(self, row):
+        index = self.filter_status_index
+        status = str(row.values[index]).strip() if index is not None else ""
+        return () if status in ("", "—", "-") else (status,)
+
+    def _layout_filter_chips(self, _event=None):
+        """Lay out the table filters within the page heading."""
+        if self.title in ("Calc Status", "Report Status"):
+            if not self.filter_chips:
+                self.chip_group.grid_remove()
+                return
+            self.chip_group.grid(row=0, column=2, sticky="e", padx=(0, s.SPACE_XS))
+            for column, chip in enumerate(self.filter_chips.values()):
+                chip.grid(row=0, column=column, sticky="w", padx=(0, s.SPACE_XS))
+            return
+
+        available = self.heading.winfo_width()
+        padding = self._apply_widget_scaling(s.SPACE_XS)
+        count_width = self.count.winfo_reqwidth()
+        title_width = self.page_label.winfo_reqwidth()
+        widths = [chip.winfo_reqwidth() + padding for chip in self.filter_chips.values()]
+        filter_space = available - count_width - self._apply_widget_scaling(s.SPACE_L)
+        toolbar_width = self.toolbar.winfo_reqwidth() + padding
+        compact = filter_space < sum(widths) + title_width + toolbar_width
+        refresh_row = 0
+        if self.refresh_status is not None:
+            side_space = (available - self.refresh_status.winfo_reqwidth()) / 2 - padding
+            refresh_row = int(side_space < max(title_width, toolbar_width))
+            compact = compact or bool(refresh_row or side_space < sum(widths) + count_width + toolbar_width)
+        filter_row = refresh_row + 1 if compact else 0
+        compact_space = available - max(count_width, toolbar_width) - padding
+        columns = max(1, int(compact_space // max(widths))) if widths and compact else len(widths)
+        layout = (refresh_row, filter_row, columns)
+        if layout == getattr(self, "_chip_layout", None):
+            return
+        self._chip_layout = layout
+        if self.refresh_status is not None:
+            if refresh_row:
+                self.refresh_status.place_forget()
+                self.refresh_status.grid(row=1, column=0, columnspan=4)
+            else:
+                self.refresh_status.grid_remove()
+                self.refresh_status.place(relx=.5, y=0, anchor="n")
+        if self.count.winfo_manager():
+            self.count.grid_configure(row=filter_row, column=3 if compact else 2)
+        if not widths:
+            self.chip_group.grid_remove()
+            return
+        self.chip_group.grid(row=filter_row, column=0 if compact else 1, columnspan=3 if compact else 1,
+                             sticky="w" if compact else "e", padx=(0, s.SPACE_XS))
+        for index, chip in enumerate(self.filter_chips.values()):
+            row, column = divmod(index, columns)
+            chip.grid(row=row, column=column, sticky="w", padx=(0, s.SPACE_XS), pady=(0, s.SPACE_XS))
+
+    def _build_table(self):
+        """Create the table, its fonts, and its empty-state label."""
+        card = ctk.CTkFrame(self, **s.CARD)
+        card.grid(row=0 if self.external_header else 1, column=0, sticky="nsew")
+        card.grid_rowconfigure(0, weight=1)
+        card.grid_columnconfigure(0, weight=1)
+        ids = tuple(str(i) for i in range(len(self.table_columns)))
+        style_name = s.table_style(card, self.title)
+        self.table = ttk.Treeview(card, columns=ids, show="headings",
+                                 selectmode="browse", style=style_name)
+        self.table.grid(row=0, column=0, sticky="nsew", padx=s.SPACE_XS, pady=s.SPACE_XS)
+        primary = next(identifier for identifier, column in zip(ids, self.table_columns, strict=True)
+                       if column.label != "#")
+        self.pinned_column = next((identifier for identifier, column in zip(ids, self.table_columns, strict=True)
+                                   if column.label == self.PINNED_COLUMN), primary)
+        self._update_visible_columns(set(ids))
+        if self.SHOW_SIDE_DETAILS:
+            self.details_enabled = True
+            self.details_button = s.action_button(self.toolbar, text="Details: On", width=96,
+                                                  command=self._toggle_side_details)
+            self.details_button.pack(side="left", padx=(0, s.SPACE_XS))
+        self._build_column_menu(self.toolbar, ids)
+        self.table.bind("<FocusIn>", lambda _: card.configure(border_color=s.CTK_FOCUS), add="+")
+        self.table.bind("<FocusOut>", lambda _: card.configure(border_color=s.CARD["border_color"]), add="+")
+        s.round_table_header(self.table)
+        self._configure_table_columns()
+        self.search_highlights = s.SearchHighlights(
+            self.table, tuple(str(index) for index, col in enumerate(self.table_columns)
+                              if col.label not in ("#", "Status")),
+            word_colors={str(index): self.TABLE_WORD_COLORS[col.label]
+                         for index, col in enumerate(self.table_columns) if col.label in self.TABLE_WORD_COLORS},
+        ) if self.HIGHLIGHT_SEARCH else None
+        self.status_badges = s.StatusBadges(self.table, self.status_column) if self.status_column is not None else None
+        self.selection_marker = s.TableSelectionMarker(self.table)
+        self._add_table_scrollbars(card)
+        self.table_rows = TableRows(self.table, self.table_columns, self.ROW_ID_COLUMNS, self.status_column,
+                                    self.number_offset, badges=self.status_badges,
+                                    spacer_before_style=self.SPACER_BEFORE_STYLE)
+        if s.supports_status_cells(self.table):
+            self.table_rows.widths.pinned_column = self.pinned_column
+        self.table_rows.widths.fit(())
+        self.table.bind("<Configure>", lambda _: self._fit_visible_columns(), add="+")
+        self._build_empty_state(card)
+        if self.SHOW_SIDE_DETAILS:
+            self._build_side_details(card)
+
+    def _build_side_details(self, card):
+        self.side_details = s.SideDetails(card, self._close_side_details)
+        self.side_details.grid(row=0, column=2, sticky="nsew", padx=(s.SPACE_XS, s.SPACE_S),
+                               pady=s.SPACE_XS)
+        self.side_details.grid_remove()
+        self.table.bind("<<TreeviewSelect>>", self._update_side_details, add="+")
+        self.winfo_toplevel().bind("<Escape>", self._escape_side_details, add="+")
+
+    def _toggle_side_details(self):
+        self.details_enabled = not self.details_enabled
+        self.details_button.configure(text="Details: On" if self.details_enabled else "Details: Off")
+        self._update_side_details()
+
+    def _update_side_details(self, _event=None):
+        if not self.details_enabled:
+            self.side_details.grid_remove()
+            return
+        selection = self.table.selection()
+        index = self.table_rows.item_indices.get(selection[0]) if selection else None
+        details = self.side_detail_fields(index, self.display_rows[index]) if index is not None else None
+        if details is None:
+            self.side_details.grid_remove()
+        else:
+            self.side_details.show(*details)
+            self.side_details.grid()
+
+    def _close_side_details(self):
+        self.side_details.grid_remove()
+        self.table.selection_remove(*self.table.selection())
+        self.table.focus_set()
+
+    def _escape_side_details(self, _event):
+        if self.side_details.winfo_ismapped():
+            self._close_side_details()
+            return "break"
+        return None
+
+    def _update_visible_columns(self, visible):
+        ids = tuple(self.table["columns"])
+        supports_pinning = s.supports_status_cells(self.table)
+        pinned = [self.pinned_column] if supports_pinning else []
+        if supports_pinning and self.table_columns[0].label == "#" and ids[0] in visible and ids[0] not in pinned:
+            pinned.insert(0, ids[0])
+        order = (*pinned, *(column for column in ids if column in visible and column not in pinned))
+        self.table.configure(displaycolumns=order)
+        if supports_pinning:
+            self.table.configure(titlecolumns=len(pinned) + 1)
+        other_data_columns = any(column != self.pinned_column and self.table_columns[int(column)].label != "#"
+                                 for column in order)
+        self.table.column(self.pinned_column, stretch=not other_data_columns)
+        for overlay in ("status_badges", "search_highlights", "selection_marker"):
+            renderer = getattr(self, overlay, None)
+            if renderer is not None:
+                renderer.schedule()
+
+    def _fit_visible_columns(self, *, reset=False):
+        """Keep the visible header spanning the table, even with one data column."""
+        columns = tuple(self.table["displaycolumns"])
+        if reset:
+            for column in columns:
+                _, width, _ = self.table_rows.widths.layout[column]
+                self.table.column(column, width=width)
+        widths = {column: self.table.column(column, "width") for column in columns}
+        spare = self.table.winfo_width() - sum(widths.values())
+        if spare <= 0:
+            return
+        stretchable = [column for column in columns if self.table.column(column, "stretch")]
+        targets = stretchable or [self.pinned_column]
+        extra, remainder = divmod(spare, len(targets))
+        for index, column in enumerate(targets):
+            self.table.column(column, width=widths[column] + extra + (index < remainder))
+
+    def _build_column_menu(self, toolbar, ids):
+        visible = {column: StringVar(master=toolbar, value="1") for column in ids}
+        menu = Menu(toolbar, tearoff=False)
+
+        def apply():
+            checked = {column for column, enabled in visible.items() if enabled.get() == "1"}
+            self._update_visible_columns(checked)
+            self.after_idle(lambda: self._fit_visible_columns(reset=True))
+
+        def show():
+            try:
+                menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+            finally:
+                menu.grab_release()
+
+        for column, description in zip(ids, self.table_columns, strict=True):
+            menu.add_checkbutton(label=description.label, variable=visible[column], command=apply,
+                                 state="disabled" if column == self.pinned_column else "normal")
+        button = s.action_button(toolbar, text="Columns", width=84, command=show)
+        button.pack(side="left")
+
+    def _build_empty_state(self, card):
+        """Build a centered callout for initial prompt, empty results, and load errors."""
+        on_submit = getattr(self.master, "on_submit", None)
+        self.empty = s.EmptyState(card, on_action=on_submit)
+        self.empty.set_message(
+            self.title, f"Ready to load {self.title}",
+            "Click below or press Enter to load records.", None,
+            action_text=f"▶  Load {self.title}" if on_submit else None,
+        )
+        self.empty.place(relx=.5, rely=.45, anchor="center")
+
+    def set_empty_state(self, error=None):
+        """Select the view’s empty message or a load error."""
+        title, detail = CommonMethods.EMPTY_RESULT_MESSAGES[self.title]
+        self.empty.set_message(self.title, title, detail, error)
+
+    def _add_table_scrollbars(self, card):
+        """Show horizontal and vertical scrollbars only on overflow."""
+        ybar = ttk.Scrollbar(card, command=self.table.yview, style="Euclid.Vertical.TScrollbar")
+        ybar.grid(row=0, column=1, sticky="ns", padx=(0, s.SPACE_XS), pady=s.SPACE_S)
+        xbar = ttk.Scrollbar(card, command=self.table.xview, orient="horizontal",
+                             style="Euclid.Horizontal.TScrollbar")
+        xbar.grid(row=1, column=0, sticky="ew", padx=s.SPACE_S, pady=(0, s.SPACE_XS))
+        ybar.grid_remove()
+        xbar.grid_remove()
+        def update_bar(bar, first, last):
+            if bar is xbar and not self.display_rows:
+                s.update_scrollbar(bar, 0.0, 1.0)
+            else:
+                s.update_scrollbar(bar, first, last)
+            if self.status_badges is not None:
+                self.status_badges.schedule()
+            if self.search_highlights is not None:
+                self.search_highlights.schedule()
+            self.selection_marker.schedule()
+
+        self.table.configure(
+            yscrollcommand=lambda first, last: update_bar(ybar, first, last),
+            xscrollcommand=lambda first, last: update_bar(xbar, first, last),
+        )
+
+    def _configure_table_columns(self):
+        """Set column alignment, sorting commands, and row tags."""
+        s.configure_table_tags(self.table, self.title)
+        self.status_column = next((str(index) for index, column in enumerate(self.table_columns)
+                                   if column.label == "Status"), None)
+        for index, col in enumerate(self.table_columns):
+            identifier = str(index)
+            anchor = "center" if identifier == self.status_column else col.anchor
+            self.table.column(identifier, stretch=col.label != "#" and identifier != self.pinned_column, anchor=anchor)
+            self.table.heading(identifier, text=col.label, anchor=anchor)
+            if self.SORTABLE and col.label != "#":
+                self.table.heading(identifier, command=lambda i=index - self.number_offset: self.sort(i))
+
+    def _bind_table_actions(self):
+        """Bind keyboard, mouse, and clipboard actions to the table."""
+        self.context_menu = Menu(self.table, tearoff=False)
+        self.context_menu.add_command(label="Copy selected row", command=self.copy_row)
+        self.context_menu.add_command(label="Copy all rows", command=self.copy_all)
+        self.table.bind("<Control-c>", self.copy_row)
+        self.table.bind("<Double-Button-1>", self.open_record)
+        self.table.bind("<Return>", self.open_record)
+        self.table.bind("<Button-3>", self.show_context_menu)
+        s.enable_row_hover(self.table)
+
+    def _start_row_stream(self, inputs, produce, *, search_applied=False, keep_rows=False):
+        """Run one producer per view, optionally replacing results only at completion."""
+        self._pending_stream = (inputs, produce, search_applied, keep_rows)
+        if self.refresh_status is not None:
+            self.refresh_status.configure(text="Checking…", text_color=s.CTK_MUTED)
+        if not keep_rows:
+            self._stream_error = None
+            self._replace_rows(inputs, (), search_applied=True, show_empty=False)
+        if self._row_stream is not None:
+            self._row_stream[1].set()
+            return
+        self._launch_row_stream()
+
+    def _launch_row_stream(self):
+        inputs, produce, search_applied, keep_rows = self._pending_stream
+        self._pending_stream = None
+        results, stopped, finished = self._row_stream = Queue(), Event(), Event()
+
+        def publish(row):
+            if stopped.is_set():
+                return False
+            results.put((row, None))
+            return True
+
+        def run():
+            try:
+                error = produce(inputs, publish, stopped.is_set)
+            except Exception as exception:
+                error = str(exception)
+            results.put((None, error))
+            finished.set()
+
+        Thread(target=run, daemon=True).start()
+        buffered_rows = [] if keep_rows else None
+        self.after(80, self._poll_row_stream, inputs, search_applied, buffered_rows)
+
+    def _poll_row_stream(self, inputs, search_applied, buffered_rows=None):
+        """Append available rows on the Tk thread and limit work per UI tick."""
+        results, _, finished = self._row_stream
+        if self._pending_stream is not None:
+            # Wait for the old check to release its resources without draining stale rows.
+            if finished.is_set():
+                self._launch_row_stream()
+            else:
+                self.after(80, self._poll_row_stream, inputs, search_applied, buffered_rows)
+            return
+        rows = []
+        complete = False
+        error = None
+        for _ in range(250):
+            try:
+                row, error = results.get_nowait()
+            except Empty:
+                break
+            if row is None:
+                complete = True
+                break
+            rows.append(row)
+
+        if complete:
+            self._row_stream = None
+            if hasattr(self, "REFRESH_MS"):
+                self.record_refresh_result(error)
+
+        if buffered_rows is not None:
+            if not complete:
+                buffered_rows.extend(rows)
+                self.after(80, self._poll_row_stream, inputs, search_applied, buffered_rows)
+                return
+            buffered_rows.extend(rows)
+            self._stream_error = error
+            self.set_empty_state(error)
+            if error and self.search_rows and not self._usable_partial_refresh(buffered_rows):
+                self._render()
+                self.event_generate("<<PageFiltersChanged>>")
+            else:
+                self._replace_rows(inputs, buffered_rows, search_applied=search_applied)
+            return
+
+        if rows or complete:
+            self._append_search_rows(inputs, rows, search_applied=search_applied)
+            self._stream_error = error if complete else None
+            self.show_empty_result = complete
+            if complete:
+                self.set_empty_state(error)
+            self._refresh_filter_chips(complete=complete)
+            self.apply_quick_filter(fit_widths=complete)
+            self.event_generate("<<PageFiltersChanged>>")
+        if not complete:
+            self.after(80, self._poll_row_stream, inputs, search_applied)
+
+    def _usable_partial_refresh(self, rows):
+        """Allow views with independent results to publish usable partial refreshes."""
+        return False
+
+    def record_refresh_result(self, error=None):
+        """Keep the last successful check even if a later refresh fails."""
+        self.refresh_error = error
+        if error is None:
+            self.last_successful_refresh = datetime.now()
+        if self.refresh_status is not None:
+            last = self.last_successful_refresh
+            when = last.strftime("%H:%M:%S" if last.date() == date.today() else "%b %d %H:%M") if last else ""
+            if error:
+                text = f"Refresh failed · Last OK {when}" if when else "Refresh failed · No successful check"
+                color = ("#B91C1C", "#FCA5A5")
+            else:
+                text, color = f"Last successful refresh {when}", ("#047857", "#86EFAC")
+            self.refresh_status.configure(text=text, text_color=color)
+
+    def _replace_rows(self, inputs, rows, *, search_applied=False, show_empty=True):
+        """Render a complete result or clear the table for a new lookup."""
+        self.show_empty_result = show_empty
+        self.search_rows = []
+        self.total_records = 0
+        self._append_search_rows(inputs, rows, search_applied=search_applied)
+        if show_empty:
+            self._refresh_filter_chips()
+        self.apply_quick_filter(fit_widths=show_empty)
+        self.event_generate("<<PageFiltersChanged>>")
+
+    def _append_search_rows(self, inputs, rows, *, search_applied):
+        """Apply the submitted search to newly available rows."""
+        terms = () if search_applied else inputs.search.casefold().split()
+        for row in rows:
+            self.total_records += 1
+            if terms:
+                searchable = " ".join(map(str, (*row.values, row.details, *row.job_names))).casefold()
+                if not all(term in searchable for term in terms):
+                    continue
+            self.search_rows.append(row)
+
+    def status_group(self, row):
+        """Return the status bar category for a record."""
+        return next((s.STATUS_GROUPS[value] for col, value in zip(self.columns, row.values)
+                     if col.label == "Status" and value in s.STATUS_GROUPS), None)
+
+    def select_quick_filter(self, name):
+        """Toggle a quick filter and notify the status bar."""
+        self.quick_filter = None if name == self.quick_filter else name
+        self.apply_quick_filter()
+        self.event_generate("<<PageFiltersChanged>>")
+
+    def apply_quick_filter(self, *, fit_widths=True):
+        """Filter the current search results and redraw the table."""
+        status = self.quick_filter
+        self.rows = [row for row in self.search_rows if status is None or status in self._row_filter_values(row)]
+        for name, chip in self.filter_chips.items():
+            s.update_filter_chip(chip, self.title, name or "Reset", name is not None and name == status)
+        self._render(fit_widths=fit_widths)
+
+    def sort(self, index):
+        """Sort by the selected column and reverse repeated sorts."""
+        self.descending = not self.descending if self.sort_column == index else False
+        self.sort_column = index
+        self._render()
+
+    def associated_rows(self):
+        """Return optional rows to append after the primary records."""
+        return ()
+
+    def flush_deferred_render(self):
+        """Apply the most recent results after the page becomes visible."""
+        if self._deferred_fit_widths is not None:
+            self._render(fit_widths=self._deferred_fit_widths)
+
+    def _render(self, *, fit_widths=True):
+        """Sort, size, and redraw the current report and job rows."""
+        fit_widths = fit_widths or bool(self._deferred_fit_widths)
+        if not self.winfo_viewable() or Wm.wm_state(self.winfo_toplevel()) == "iconic":
+            self._deferred_fit_widths = fit_widths
+            return
+        self._deferred_fit_widths = None
+        self._sort_rows()
+        jobs = self.associated_rows()
+        self.display_rows = [*self.rows, *jobs]
+        self.table_rows.sync(self.display_rows, len(self.rows), self.sort_column, self.descending,
+                             fit_widths=fit_widths)
+        self._fit_visible_columns()
+        if self.SHOW_SIDE_DETAILS:
+            self._update_side_details()
+        if self.search_highlights is not None:
+            self.search_highlights.schedule()
+        self.selection_marker.schedule()
+        visible = len(self.rows)
+        count = f"{visible} records"
+        if visible != self.total_records or self.quick_filter is not None:
+            count = f"{visible} of {self.total_records} records"
+        if jobs:
+            job_label = "job" if len(jobs) == 1 else "jobs"
+            count += f" · {len(jobs)} {job_label}"
+        if self._stream_error and self.total_records:
+            count += " · Incomplete"
+        if self.total_records or self.show_empty_result:
+            if self.count.cget("text") != count:
+                self.count.configure(text=count)
+            if not self.count.winfo_manager():
+                self.count.grid()
+                self._chip_layout = None
+                self._layout_filter_chips()
+        elif self.count.winfo_manager():
+            self.count.grid_remove()
+        show_message = self.show_empty_result and not self.rows
+        if show_message and not self.empty.winfo_manager():
+            self.empty.place(relx=.5, rely=.45, anchor="center")
+        elif not show_message and self.empty.winfo_manager():
+            self.empty.place_forget()
+
+    def _sort_rows(self):
+        """Sort primary records using the active column and direction."""
+        if self.sort_column is not None:
+            column = self.sort_column
+
+            def key(row):
+                """Keep numeric values sortable as numbers and compare other values as text."""
+                value = row.values[column]
+                return (0, value) if isinstance(value, (int, float)) else (1, str(value).casefold())
+
+            self.rows.sort(key=key, reverse=self.descending)
+
+    def add_job_map_action(self, open_job_map):
+        """Expose the Job Map on rows that identify a single AutoSys job."""
+        self.open_job_map = open_job_map
+        self.context_menu.add_separator()
+        self.add_job_action("AutoSys Job Map", open_job_map)
+
+    def add_job_action(self, label, open_job):
+        """Add a menu action for rows linked to exactly one AutoSys job."""
+        self.job_menu_labels = (*getattr(self, "job_menu_labels", ()), label)
+        self.context_menu.add_command(label=label, command=lambda: self._open_selected_job(open_job),
+                                      state="disabled")
+
+    def selected_display_row(self):
+        selection = self.table.selection()
+        index = self.table_rows.item_indices.get(selection[0]) if selection else None
+        return self.display_rows[index] if index is not None else None
+
+    def _open_selected_job(self, open_job):
+        row = self.selected_display_row()
+        if row is not None and len(row.job_names) == 1:
+            open_job(row.job_names[0])
+
+    def show_context_menu(self, event):
+        """Open the copy menu for the clicked table row."""
+        tree = event.widget
+        if tree.identify_region(event.x, event.y) in ("heading", "separator"):
+            return None
+        item = tree.identify_row(event.y)
+        if item:
+            tree.selection_set(item)
+            tree.focus(item)
+        self.context_menu.entryconfigure(0, state="normal" if any(item in self.table_rows.item_indices for item in self.table.selection()) else "disabled")
+        self.context_menu.entryconfigure(1, state="normal" if self.rows else "disabled")
+        for label in getattr(self, "job_menu_labels", ()):
+            row = self.selected_display_row() if item else None
+            self.context_menu.entryconfigure(label, state="normal" if row and len(row.job_names) == 1 else "disabled")
+        try:
+            self.context_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.context_menu.grab_release()
+        return "break"
+
+    def write_clipboard(self, rows):
+        """Write raw rows as tab-separated values for pasting."""
+        CommonMethods.copy_tsv(self, rows)
+
+    def copy_row(self, _event=None):
+        """Copy the selected record to the clipboard."""
+        selection = (_event.widget if _event is not None else self.table).selection()
+        if selection and selection[0] in self.table_rows.item_indices:
+            index = self.table_rows.item_indices[selection[0]]
+            self.write_clipboard([self._clipboard_values(index)])
+        return "break"
+
+    def copy_all(self):
+        """Copy column headings and every displayed record."""
+        if self.rows:
+            self.write_clipboard([tuple(column.label for column in self.table_columns),
+                                  *(self._clipboard_values(i) for i in range(len(self.display_rows)))])
+
+    def _clipboard_values(self, index):
+        return self.table_rows.numbered_values(self.display_rows[index], index, index >= len(self.rows))
+
+    def open_record(self, event=None):
+        """Resolve the selected row and dispatch its open action."""
+        tree = event.widget if event is not None else self.table
+        if event is not None and event.num == 1:
+            if tree.identify_region(event.x, event.y) not in ("cell", "tree"):
+                return None
+            item = tree.identify_row(event.y)
+        else:
+            selection = tree.selection()
+            item = selection[0] if selection else ""
+        index = self.table_rows.item_indices.get(item)
+        if index is None:
+            return None
+        return self.open_display_row(index, self.display_rows[index])
+
+    def open_display_row(self, index, row):
+        """Open the reusable record details popup for the selected record."""
+        s.RecordDetails(self, self.title, self.columns, row, self.write_clipboard)
+        return "break"
